@@ -11,6 +11,7 @@ This repo currently holds the **geometry + SLAM half** of the pipeline, tested o
 | `sim.py` | Synthetic trackdrive: blue/yellow cone layout, a driven lap, noisy odometry, and noisy detections (pixel noise, unknown chassis pitch, misses, colour flips, phantom cones) |
 | `ekf_slam.py` | EKF-SLAM over cone landmarks; colour-gated Mahalanobis nearest-neighbour association |
 | `run.py` | Experiments; prints tables and writes `results/slam_map.png` |
+| `samples.py` | Sample gallery: a few frames, each as a camera image plus a top-down plot of predicted vs true cone positions (`results/samples.png`) |
 | `viz.py` | Frame-by-frame visualizer: camera view + top-down map, showing what SLAM did with every detection |
 | `test_pipeline.py` | `python3 test_pipeline.py`: projection round trip + noiseless SLAM sanity check |
 

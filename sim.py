@@ -60,7 +60,7 @@ def odometry(v, w, rng, sv=0.05, sw=0.02, w_bias=0.01):
 
 
 def detect(pose, cones, colours, cam: Camera, rng, px_noise=1.5, pitch_noise=np.deg2rad(1.0),
-           max_range=25.0, p_miss_far=0.4, p_colour_flip=0.02, n_false=0.3):
+           max_range=25.0, p_miss_far=0.4, p_colour_flip=0.02, n_false=0.3, return_ids=False):
     """What the segmentation model would hand us for one frame.
 
     Returns pixels (K,2) of cone base points, their colours (K,), and the true
@@ -89,4 +89,6 @@ def detect(pose, cones, colours, cam: Camera, rng, px_noise=1.5, pitch_noise=np.
         fp = np.column_stack([rng.uniform(0, cam.width, k), rng.uniform(cam.cy + 40, cam.height, k)])
         uv = np.vstack([uv, fp])
         col = np.concatenate([col, rng.integers(0, 2, k)])
+    if return_ids:  # which true cone each detection came from, -1 for phantoms
+        return uv, col, pitch, np.concatenate([np.flatnonzero(vis), np.full(k, -1)])
     return uv, col, pitch
