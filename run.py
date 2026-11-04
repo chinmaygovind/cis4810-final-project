@@ -6,8 +6,6 @@
 import argparse
 from pathlib import Path
 
-import matplotlib
-matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -48,7 +46,8 @@ def match_map(est, est_col, cones, colours, tol=1.0):
     return np.array(errs), false
 
 
-def slam_lap(cam, rng, laps=2.0, dt=0.05, min_hits=2, max_range=15.0):
+def slam_lap(cam, rng, laps=2.0, dt=0.05, min_hits=2, max_range=15.0, log=None, plot=True):
+    """Run EKF-SLAM on the simulated track. If `log` is a list, one dict per frame is appended (for viz.py)."""
     centre, cones, colours = make_track()
     poses, v, w = drive(centre, dt=dt, laps=laps)
     vo, wo = odometry(v, w, rng)
@@ -61,10 +60,20 @@ def slam_lap(cam, rng, laps=2.0, dt=0.05, min_hits=2, max_range=15.0):
             ekf.predict(vo[k], wo[k], dt)
             dr = dr + [vo[k] * dt * np.cos(dr[2]), vo[k] * dt * np.sin(dr[2]), wo[k] * dt]
             dr[2] = wrap(dr[2])
-        uv, col, _ = detect(poses[k], cones, colours, cam, rng)
-        ekf.update(cam.ground_point(uv), col, max_range)
+        uv, col, pitch = detect(poses[k], cones, colours, cam, rng)
+        z = cam.ground_point(uv)
+        pose_before = ekf.mu[:3].copy()  # the pose the detections were placed from
+        outcome = ekf.update(z, col, max_range)
         est_traj.append(ekf.mu[:3].copy())
         dr_traj.append(dr.copy())
+        if log is not None:
+            n = len(ekf.colour)
+            log.append(dict(
+                true=poses[k].copy(), est=ekf.mu[:3].copy(), est_before=pose_before, P_pose=ekf.P[:2, :2].copy(),
+                odom=dr.copy(), uv=uv, col=col, pitch=pitch, z=z, outcome=outcome,
+                lm=ekf.landmarks.copy(), lm_col=np.array(ekf.colour), lm_hits=np.array(ekf.hits),
+                lm_cov=ekf.P[3:, 3:].reshape(n, 2, n, 2)[np.arange(n), :, np.arange(n), :].copy(),
+            ))
     est_traj, dr_traj = np.array(est_traj), np.array(dr_traj)
 
     keep = np.array(ekf.hits) >= min_hits
@@ -79,6 +88,8 @@ def slam_lap(cam, rng, laps=2.0, dt=0.05, min_hits=2, max_range=15.0):
         final_err_odom=np.linalg.norm(dr_traj[-1, :2] - poses[-1, :2]),
     )
 
+    if not plot:
+        return stats
     fig, ax = plt.subplots(figsize=(8, 6))
     for c, name in [(0, "tab:blue"), (1, "gold")]:
         m = colours == c

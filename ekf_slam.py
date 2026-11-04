@@ -69,9 +69,14 @@ class EKFSLAM:
         return Rt @ d, H, idx
 
     def update(self, zs, cols, max_range=15.0):
-        """zs: (K,2) car-frame cone positions, cols: (K,) colours. Cones beyond max_range are ignored."""
+        """zs: (K,2) car-frame cone positions, cols: (K,) colours. Cones beyond max_range are ignored.
+
+        Returns what happened to each measurement: ("match", j), ("new", j), ("ambiguous", None) or ("skip", None).
+        """
+        out = []
         for z, c in zip(zs, cols):
             if not np.all(np.isfinite(z)) or np.hypot(*z) > max_range:
+                out.append(("skip", None))
                 continue
             Rm = meas_cov(z)
             best = np.inf
@@ -89,8 +94,13 @@ class EKFSLAM:
                 self.P -= K @ bS @ K.T
                 self.P = 0.5 * (self.P + self.P.T)
                 self.hits[bj] += 1
+                out.append(("match", bj))
             elif best > NEW:
                 self._add(z, Rm, c)
+                out.append(("new", len(self.colour) - 1))
+            else:
+                out.append(("ambiguous", None))
+        return out
 
     def _add(self, z, Rm, c):
         th = self.mu[2]

@@ -11,9 +11,24 @@ This repo currently holds the **geometry + SLAM half** of the pipeline, tested o
 | `sim.py` | Synthetic trackdrive: blue/yellow cone layout, a driven lap, noisy odometry, and noisy detections (pixel noise, unknown chassis pitch, misses, colour flips, phantom cones) |
 | `ekf_slam.py` | EKF-SLAM over cone landmarks; colour-gated Mahalanobis nearest-neighbour association |
 | `run.py` | Experiments; prints tables and writes `results/slam_map.png` |
+| `viz.py` | Frame-by-frame visualizer: camera view + top-down map, showing what SLAM did with every detection |
 | `test_pipeline.py` | `python3 test_pipeline.py`: projection round trip + noiseless SLAM sanity check |
 
 Needs only `numpy` and `matplotlib`. Run `python3 run.py [--max-range 10]` (~1 min).
+
+## Visualizer
+
+```
+python3 viz.py                     # interactive window: slider, space = play/pause, left/right = step
+python3 viz.py --window 0          # whole track instead of following the car
+python3 viz.py --save results/slam.mp4 --every 2
+```
+
+Left is the camera view: hollow circles are the true cones, filled dots are the detections, and each
+dot's outline shows what SLAM did with it (green matched, orange new landmark, grey ambiguous, light
+grey beyond max range). Right is the top-down map: true cones, mapped landmarks with 2-sigma ellipses,
+true / EKF / odometry-only paths, and green lines joining each detection to the landmark it matched.
+A pre-rendered run (2 laps, 10 m max range) is in `results/slam.mp4`.
 
 ## Results so far (simulation, seed 0)
 
