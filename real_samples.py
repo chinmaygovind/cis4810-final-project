@@ -1,6 +1,8 @@
 """2D->3D on real FSAE images (FSOCO sample: 10 frames from four teams' cars, hand-labelled cone boxes).
 
     python3 real_samples.py [--dir data/fsoco_sample/fsoco_sample] [--hfov 90] [--no-show]
+    python3 real_samples.py --dir data/fsoco_kaggle --n 8      # YOLO-format FSOCO subset: plot 8 random
+                                                              # frames, score every frame
 
 These images come with no camera calibration, so each frame calibrates itself from the cones:
 
@@ -29,6 +31,20 @@ COL = {"blue_cone": "tab:blue", "yellow_cone": "gold", "orange_cone": "darkorang
        "large_orange_cone": "orangered", "unknown_cone": "0.5"}
 HEIGHT = {"large_orange_cone": 0.505}  # everything else is a small cone
 SMALL = 0.325
+
+
+YOLO_NAMES = {0: "yellow_cone", 1: "blue_cone", 2: "orange_cone", 3: "large_orange_cone", 4: "unknown_cone"}
+
+
+def load_yolo(txt_path, W, H):
+    """YOLO labels: class cx cy w h, normalised to the full image."""
+    boxes = []
+    for line in Path(txt_path).read_text().split("\n"):
+        if line.strip():
+            c, cx, cy, w, h = line.split()[:5]
+            cx, cy, w, h = float(cx) * W, float(cy) * H, float(w) * W, float(h) * H
+            boxes.append((cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, YOLO_NAMES.get(int(c), "unknown_cone")))
+    return boxes
 
 
 def load(json_path):
@@ -66,20 +82,31 @@ def main():
     ap.add_argument("--dir", default=str(ROOT / "data/fsoco_sample/fsoco_sample"))
     ap.add_argument("--hfov", type=float, default=90.0, help="assumed horizontal field of view (deg)")
     ap.add_argument("--min-box", type=float, default=12, help="ignore boxes shorter than this (px)")
+    ap.add_argument("--n", type=int, default=0, help="plot only n random frames (0 = all); every frame is still scored")
+    ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no-show", action="store_true")
     args = ap.parse_args()
 
     d = Path(args.dir)
     imgs = sorted((d / "images").iterdir())
-    fig, axes = plt.subplots(len(imgs), 2, figsize=(15, 4.2 * len(imgs)), squeeze=False,
-                             gridspec_kw=dict(width_ratios=[1.7, 1]))
+    yolo = (d / "labels").is_dir()
+    if args.n:  # score everything, but plot a random subset of frames that could be calibrated
+        rng = np.random.default_rng(args.seed)
+        imgs = list(rng.permutation(imgs))
     summary = []
-    for (axi, axt), p in zip(axes, imgs):
+    rows_plotted = 0
+    nplot = args.n or len(imgs)
+    fig, axes = plt.subplots(nplot, 2, figsize=(15, 4.2 * nplot), squeeze=False,
+                             gridspec_kw=dict(width_ratios=[1.7, 1]))
+    for p in imgs:
         im = plt.imread(p)
         c0, r0, c1, r1 = content_box(im)
         f = (c1 - c0) / 2 / np.tan(np.deg2rad(args.hfov) / 2)
         cx, cy = (c0 + c1) / 2, (r0 + r1) / 2
-        boxes = load(d / "bounding_boxes" / f"{p.name}.json")
+        boxes = (load_yolo(d / "labels" / f"{p.stem}.txt", im.shape[1], im.shape[0]) if yolo
+                 else load(d / "bounding_boxes" / f"{p.name}.json"))
+        plot = rows_plotted < nplot
+        axi, axt = axes[rows_plotted] if plot else plt.subplots(1, 2)[1]
         axi.imshow(im)
         axi.set_xlim(c0, c1), axi.set_ylim(r1, r0)
         for x0, y0, x1, y1, c in boxes:
@@ -91,8 +118,15 @@ def main():
         cols = [c for x0, y0, x1, y1, c in boxes if y1 - y0 >= args.min_box and x0 > c0 + 1 and x1 < c1 - 2 and y1 < r1 - 2]
         title = f"{p.name}: {len(boxes)} labelled cones"
         if len(b) < 3:
-            axi.set_title(title + " (too few usable cones to calibrate)", fontsize=9)
-            axt.axis("off")
+            summary.append((p.name, np.nan, np.nan, np.nan, np.nan))
+            if plot and not args.n:
+                axi.set_title(title + " (too few usable cones to calibrate)", fontsize=9)
+                axt.axis("off")
+                rows_plotted += 1
+            else:
+                axi.cla(), axt.cla()
+            if not plot:
+                plt.close(axi.figure)
             continue
 
         u = (b[:, 0] + b[:, 2]) / 2
@@ -133,14 +167,29 @@ def main():
         axt.set_title(f"flat-ground vs cone-size range: median gap {np.median(err):.2f} m "
                       f"(level-camera guess: {summary[-1][4]:.2f} m)", fontsize=9)
         axi.set_xticks([]), axi.set_yticks([])
+        if plot:
+            rows_plotted += 1
+        else:
+            plt.close(axi.figure)
 
+    for axi, axt in axes[rows_plotted:]:
+        axi.axis("off"), axt.axis("off")
     fig.tight_layout()
-    out = ROOT / "results" / "real_samples.png"
+    out = ROOT / "results" / ("real_samples.png" if d.name == "fsoco_sample" else f"real_samples_{d.name}.png")
     out.parent.mkdir(exist_ok=True)
     fig.savefig(out, dpi=80)
     print(f"{'image':<18}{'pitch':>8}{'cam h':>8}{'gap, fitted':>13}{'gap, level':>12}")
-    for n, pt, ch, e, el in summary:
-        print(f"{n:<18}{pt:>+7.1f}°{ch:>7.2f}m{e:>12.2f}m{el:>11.2f}m")
+    if len(summary) <= 30:
+        for n, pt, ch, e, el in summary:
+            print(f"{n:<18}{pt:>+7.1f}°{ch:>7.2f}m{e:>12.2f}m{el:>11.2f}m")
+    a = np.array([s[1:] for s in summary], float)
+    ok = np.isfinite(a[:, 2])
+    fit, lvl = a[ok, 2], a[ok, 3]
+    print(f"\n{ok.sum()}/{len(a)} frames had >= 3 usable cones and were calibrated.")
+    print(f"flat-ground vs cone-size gap, median over frames: fitted horizon {np.median(fit):.2f} m, "
+          f"level camera {np.nanmedian(lvl):.2f} m")
+    print(f"frames with median gap < 0.5 m: fitted {np.mean(fit < 0.5):.0%}, level {np.mean(lvl[np.isfinite(lvl)] < 0.5):.0%}")
+    print(f"fitted camera height: median {np.median(a[ok, 1]):.2f} m (IQR {np.percentile(a[ok, 1], 25):.2f}-{np.percentile(a[ok, 1], 75):.2f} m)")
     print(f"wrote {out}")
     if not args.no_show:
         plt.show()

@@ -13,6 +13,7 @@ This repo currently holds the **geometry + SLAM half** of the pipeline, tested o
 | `run.py` | Experiments; prints tables and writes `results/slam_map.png` |
 | `samples.py` | Sample gallery: a few frames, each as a camera image plus a top-down plot of predicted vs true cone positions (`results/samples.png`) |
 | `real_samples.py` | 2D->3D on **real** images (FSOCO sample, 10 frames): per-frame horizon/camera-height calibration from the cones, flat-ground vs cone-size range (`results/real_samples.png`) |
+| `fetch_fsoco_kaggle.py` | Downloads 5 labelled images per team from the [Kaggle copy of FSOCO](https://www.kaggle.com/datasets/krupalshah123/fsoco-training-data) (the full set is 31.6 GB) |
 | `viz.py` | Frame-by-frame visualizer: camera view + top-down map, showing what SLAM did with every detection |
 | `test_pipeline.py` | `python3 test_pipeline.py`: projection round trip + noiseless SLAM sanity check |
 
@@ -77,7 +78,12 @@ intercept is the horizon and whose slope is camera height / cone height) brings 
 7 of 10 frames; assuming a level camera instead is off by 0.2-12.6 m (median 4.8 m). Fitted camera heights
 are 0.6-1.0 m on the onboard frames. Failures: ff_00006 is not an onboard view, ff_00267 has a rolled camera,
 and frames where most cones are far (ff_00258) have few pixels per cone. This is the per-frame pitch
-estimation iteration, working on real data. Focal length is assumed (90 deg HFOV), so metric scale is approximate.
+estimation iteration, working on real data.
+
+On a bigger, more varied set (`fetch_fsoco_kaggle.py`: 95 frames, 5 from each of 19 teams;
+`python3 real_samples.py --dir data/fsoco_kaggle --n 8`), 87 frames had at least 3 usable cones.
+Median flat-ground vs cone-size gap per frame: **0.52 m with the fitted horizon vs 6.51 m assuming a
+level camera**; 47% vs 6% of frames under 0.5 m. Fitted camera height: median 0.90 m (IQR 0.70-1.04 m). Focal length is assumed (90 deg HFOV), so metric scale is approximate.
 
 ## Next iterations
 1. Estimate per-frame pitch (e.g. from the known cone spacing/track width, or an IMU) and re-run Exp 1 and 2.
