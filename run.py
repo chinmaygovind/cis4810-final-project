@@ -1,0 +1,124 @@
+"""Experiments on the simulated track. Prints tables and writes plots to results/.
+
+    python3 run.py            # both experiments
+    python3 run.py --seed 3
+"""
+import argparse
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+
+from ekf_slam import EKFSLAM
+from geometry import Camera
+from sim import detect, drive, make_track, odometry, wrap
+
+OUT = Path(__file__).parent / "results"
+BINS = [0, 5, 10, 15, 20, 25]
+
+
+def range_error(cam, rng, pitch_noise, n=20000):
+    """Flat-ground projection of single cones: |error| binned by true range."""
+    pts = np.column_stack([rng.uniform(2, 25, n), rng.uniform(-6, 6, n), np.zeros(n)])
+    pitch = cam.pitch + pitch_noise * rng.standard_normal(n)
+    uv = np.array([cam.project(p, t)[0][0] for p, t in zip(pts, pitch)]) + 1.5 * rng.standard_normal((n, 2))
+    est = cam.ground_point(uv)
+    ok = np.all(np.isfinite(est), axis=1)
+    err = np.linalg.norm(est - pts[:, :2], axis=1)
+    r = np.linalg.norm(pts[:, :2], axis=1)
+    rows = []
+    for lo, hi in zip(BINS, BINS[1:]):
+        m = ok & (r >= lo) & (r < hi)
+        if m.any():
+            rows.append((lo, hi, np.median(err[m]), np.percentile(err[m], 90), 1 - m.sum() / ((r >= lo) & (r < hi)).sum()))
+    return rows
+
+
+def match_map(est, est_col, cones, colours, tol=1.0):
+    """Pair each estimated landmark with the nearest true cone of its colour. Returns errors and false-landmark count."""
+    errs, false = [], 0
+    for p, c in zip(est, est_col):
+        d = np.linalg.norm(cones[colours == c] - p, axis=1)
+        if d.min() < tol:
+            errs.append(d.min())
+        else:
+            false += 1
+    return np.array(errs), false
+
+
+def slam_lap(cam, rng, laps=2.0, dt=0.05, min_hits=2, max_range=15.0):
+    centre, cones, colours = make_track()
+    poses, v, w = drive(centre, dt=dt, laps=laps)
+    vo, wo = odometry(v, w, rng)
+
+    ekf = EKFSLAM(poses[0])
+    dr = poses[0].astype(float).copy()
+    est_traj, dr_traj = [], []
+    for k in range(len(poses)):
+        if k:
+            ekf.predict(vo[k], wo[k], dt)
+            dr = dr + [vo[k] * dt * np.cos(dr[2]), vo[k] * dt * np.sin(dr[2]), wo[k] * dt]
+            dr[2] = wrap(dr[2])
+        uv, col, _ = detect(poses[k], cones, colours, cam, rng)
+        ekf.update(cam.ground_point(uv), col, max_range)
+        est_traj.append(ekf.mu[:3].copy())
+        dr_traj.append(dr.copy())
+    est_traj, dr_traj = np.array(est_traj), np.array(dr_traj)
+
+    keep = np.array(ekf.hits) >= min_hits
+    lm, lcol = ekf.landmarks[keep], np.array(ekf.colour)[keep]
+    errs, false = match_map(lm, lcol, cones, colours)
+    pos_rmse = lambda tr: np.sqrt(np.mean(np.sum((tr[:, :2] - poses[:, :2]) ** 2, axis=1)))
+    stats = dict(
+        cones=len(cones), mapped=len(errs), false=false, dropped=int((~keep).sum()),
+        map_rmse=np.sqrt(np.mean(errs ** 2)) if len(errs) else np.nan,
+        pose_rmse_ekf=pos_rmse(est_traj), pose_rmse_odom=pos_rmse(dr_traj),
+        final_err_ekf=np.linalg.norm(est_traj[-1, :2] - poses[-1, :2]),
+        final_err_odom=np.linalg.norm(dr_traj[-1, :2] - poses[-1, :2]),
+    )
+
+    fig, ax = plt.subplots(figsize=(8, 6))
+    for c, name in [(0, "tab:blue"), (1, "gold")]:
+        m = colours == c
+        ax.scatter(*cones[m].T, s=30, facecolors="none", edgecolors=name, label=f"true {'blue' if c == 0 else 'yellow'}")
+        ax.scatter(*lm[lcol == c].T, s=8, c=name, marker="x")
+    ax.plot(*poses[:, :2].T, "k-", lw=1, label="true path")
+    ax.plot(*est_traj[:, :2].T, "g-", lw=1, label="EKF-SLAM")
+    ax.plot(*dr_traj[:, :2].T, "r--", lw=1, label="odometry only")
+    ax.set_aspect("equal")
+    ax.legend(loc="upper right", fontsize=8)
+    ax.set_title(f"Simulated track, {laps:g} laps (x = mapped cones)")
+    fig.savefig(OUT / "slam_map.png", dpi=150, bbox_inches="tight")
+    return stats
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--max-range", type=float, default=15.0, help="ignore detections farther than this (m)")
+    args = ap.parse_args()
+    rng = np.random.default_rng(args.seed)
+    OUT.mkdir(exist_ok=True)
+    cam = Camera()
+
+    print("== Exp 1: flat-ground 2D->3D range error (1.5 px noise) ==")
+    for label, pn in [("pitch known", 0.0), ("pitch +-1 deg unmodelled", np.deg2rad(1.0))]:
+        print(f"-- {label}")
+        print("  range (m)   median err (m)   p90 err (m)   lost (above horizon)")
+        for lo, hi, med, p90, lost in range_error(cam, rng, pn):
+            print(f"  {lo:>2}-{hi:<2}        {med:6.3f}           {p90:6.3f}         {lost:5.1%}")
+
+    print(f"\n== Exp 2: EKF-SLAM vs odometry only (2 laps, noisy detections, +-1 deg pitch, max range {args.max_range:g} m) ==")
+    s = slam_lap(cam, rng, max_range=args.max_range)
+    print(f"  cones mapped        {s['mapped']}/{s['cones']}  (false landmarks {s['false']}, "
+          f"{s['dropped']} seen once and discarded)")
+    print(f"  map RMSE            {s['map_rmse']:.3f} m")
+    print(f"  pose RMSE           EKF {s['pose_rmse_ekf']:.3f} m   odometry {s['pose_rmse_odom']:.3f} m")
+    print(f"  final pos. error    EKF {s['final_err_ekf']:.3f} m   odometry {s['final_err_odom']:.3f} m")
+    print(f"\n  plot: {OUT / 'slam_map.png'}")
+
+
+if __name__ == "__main__":
+    main()
