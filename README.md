@@ -12,6 +12,7 @@ This repo currently holds the **geometry + SLAM half** of the pipeline, tested o
 | `ekf_slam.py` | EKF-SLAM over cone landmarks; colour-gated Mahalanobis nearest-neighbour association |
 | `run.py` | Experiments; prints tables and writes `results/slam_map.png` |
 | `samples.py` | Sample gallery: a few frames, each as a camera image plus a top-down plot of predicted vs true cone positions (`results/samples.png`) |
+| `real_samples.py` | 2D->3D on **real** images (FSOCO sample, 10 frames): per-frame horizon/camera-height calibration from the cones, flat-ground vs cone-size range (`results/real_samples.png`) |
 | `viz.py` | Frame-by-frame visualizer: camera view + top-down map, showing what SLAM did with every detection |
 | `test_pipeline.py` | `python3 test_pipeline.py`: projection round trip + noiseless SLAM sanity check |
 
@@ -67,6 +68,16 @@ every metric. It still maps only ~71% of the cones and adds ~70 false landmarks,
 seeds is large. Both come from the pitch-induced range errors in Exp 1: re-observations miss the
 association gate and get added as new cones. (An earlier single-seed version of this table claimed a
 ~5 cm final error; that was one lucky noise draw.)
+
+**Exp 3: real images (FSOCO sample).** `data/` is git-ignored; get the 10-frame sample with
+`curl -L -o data/fsoco_sample.zip "https://drive.usercontent.google.com/download?id=1l2k7q0KG7ejqquepgJBMeJkwueVutf5t&export=download&confirm=t" && unzip data/fsoco_sample.zip -d data/fsoco_sample`.
+There's no 3D ground truth, so flat-ground range is compared against range from the cone's pixel height
+(pitch-free). Fitting each frame's horizon from its own cones (base row vs. box height is a line whose
+intercept is the horizon and whose slope is camera height / cone height) brings the two within ~0.5 m on
+7 of 10 frames; assuming a level camera instead is off by 0.2-12.6 m (median 4.8 m). Fitted camera heights
+are 0.6-1.0 m on the onboard frames. Failures: ff_00006 is not an onboard view, ff_00267 has a rolled camera,
+and frames where most cones are far (ff_00258) have few pixels per cone. This is the per-frame pitch
+estimation iteration, working on real data. Focal length is assumed (90 deg HFOV), so metric scale is approximate.
 
 ## Next iterations
 1. Estimate per-frame pitch (e.g. from the known cone spacing/track width, or an IMU) and re-run Exp 1 and 2.
