@@ -48,19 +48,24 @@ Pixel noise alone is fine out to ~15 m. An unknown 1 deg pitch wobble is the dom
 worse, because range from a flat-ground ray scales as (r^2 + h^2)/h per radian of angle error.
 This is the case for PnP on cone keypoints, or for estimating pitch per frame.
 
-**Exp 2: EKF-SLAM, 2 laps, max detection range swept** (84 true cones; odometry has 5% speed noise and a yaw-rate bias):
+**Exp 2: EKF-SLAM, 2 laps, max detection range swept.** 84 true cones; odometry has 5% speed noise and a
+yaw-rate bias. Each row is the mean +- std over 10 noise seeds (`python3 run.py --sweep 6 8 10 12 15 --seeds 10`, ~5 min):
 
-| Max range | Cones mapped | False landmarks | Map RMSE | Pose RMSE (EKF / odometry only) | Final position error (EKF / odometry only) |
+| Max range | Cones mapped | False landmarks | Map RMSE (m) | Pose RMSE, EKF (m) | Final position error, EKF (m) |
 |---|---|---|---|---|---|
-| 6 m | 31 | 129 | 0.59 m | 3.18 / 5.95 m | 6.45 / 12.97 m |
-| 8 m | 42 | 132 | 0.61 m | 1.87 / 5.95 m | 2.36 / 12.97 m |
-| **10 m** | **46** | **48** | 0.61 m | **0.92** / 5.95 m | 0.05 / 12.97 m |
-| 12 m | 49 | 52 | 0.62 m | 1.08 / 5.95 m | 0.03 / 12.97 m |
-| 15 m | 41 | 72 | 0.58 m | 1.32 / 5.95 m | 0.04 / 12.97 m |
+| 6 m | 38.2 +- 7.6 | 115 +- 22 | 0.60 +- 0.04 | 2.87 +- 0.70 | 5.76 +- 2.25 |
+| 8 m | 56.6 +- 16.4 | 84 +- 29 | 0.60 +- 0.04 | 1.44 +- 0.37 | 2.27 +- 1.85 |
+| **10 m** | **59.8 +- 10.7** | **70 +- 35** | 0.58 +- 0.05 | **1.26 +- 0.51** | **1.03 +- 1.07** |
+| 12 m | 46.6 +- 9.5 | 96 +- 41 | 0.59 +- 0.03 | 1.48 +- 0.56 | 1.43 +- 1.83 |
+| 15 m | 53.7 +- 15.7 | 110 +- 39 | 0.59 +- 0.03 | 1.55 +- 0.51 | 1.58 +- 1.88 |
 
-SLAM removes the odometry drift (13 m to ~5 cm after two laps), but at most ~58% of the cones end up mapped
-and there are many false landmarks. That comes from the pitch-induced range errors in Exp 1:
-re-observations miss the association gate and get added as new cones.
+Odometry alone, for comparison: pose RMSE 5.97 +- 0.49 m, final position error 13.10 +- 1.19 m.
+
+SLAM cuts the end-of-run drift from about 13 m to about 1 m, and a 10 m cut-off is the best setting on
+every metric. It still maps only ~71% of the cones and adds ~70 false landmarks, and the spread between
+seeds is large. Both come from the pitch-induced range errors in Exp 1: re-observations miss the
+association gate and get added as new cones. (An earlier single-seed version of this table claimed a
+~5 cm final error; that was one lucky noise draw.)
 
 ## Next iterations
 1. Estimate per-frame pitch (e.g. from the known cone spacing/track width, or an IMU) and re-run Exp 1 and 2.

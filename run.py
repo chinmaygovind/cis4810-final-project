@@ -105,11 +105,35 @@ def slam_lap(cam, rng, laps=2.0, dt=0.05, min_hits=2, max_range=15.0, log=None, 
     return stats
 
 
+def _one(job):
+    r, seed = job
+    return r, slam_lap(Camera(), np.random.default_rng(seed), max_range=r, plot=False)
+
+
+def sweep(ranges, seeds):
+    """Exp 2 for every (max range, seed) pair in parallel; print mean and std per range."""
+    from multiprocessing import Pool
+    with Pool() as pool:
+        res = pool.map(_one, [(r, s) for r in ranges for s in range(seeds)])
+    keys = ["mapped", "false", "map_rmse", "pose_rmse_ekf", "final_err_ekf", "pose_rmse_odom", "final_err_odom"]
+    print(f"== Exp 2 sweep: {seeds} seeds per max range, mean +- std (84 true cones) ==")
+    print("| Max range | " + " | ".join(keys) + " |")
+    print("|---" * (len(keys) + 1) + "|")
+    for r in ranges:
+        rows = np.array([[st[k] for k in keys] for rr, st in res if rr == r])
+        cells = [f"{m:.2f} +- {sd:.2f}" for m, sd in zip(rows.mean(0), rows.std(0))]
+        print(f"| {r:g} m | " + " | ".join(cells) + " |")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--max-range", type=float, default=15.0, help="ignore detections farther than this (m)")
+    ap.add_argument("--sweep", type=float, nargs="+", help="max ranges to compare (Exp 2 only), e.g. --sweep 6 8 10 12 15")
+    ap.add_argument("--seeds", type=int, default=10, help="seeds per max range for --sweep")
     args = ap.parse_args()
+    if args.sweep:
+        return sweep(args.sweep, args.seeds)
     rng = np.random.default_rng(args.seed)
     OUT.mkdir(exist_ok=True)
     cam = Camera()
