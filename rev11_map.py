@@ -52,6 +52,8 @@ def fetch_log(password=None):
 def load_log(path):
     """Cached 10 Hz log csv -> dict of arrays: unix time, east / north metres, unwrapped heading (cw from north), wheel speed."""
     d = pd.read_csv(path, index_col=0)
+    d = d[(d.lat != 0) & (d.lon != 0)]                         # gps reads 0,0 with no fix (e.g. at session start)
+    d = d[(abs(d.lat - d.lat.median()) < 0.01) & (abs(d.lon - d.lon.median()) < 0.01)]   # and 100 ms buckets can half-average a 0 in
     t = d.index.values / 1e6
     e = (np.radians(d.lon.values) - np.radians(-75.16)) * 6371e3 * np.cos(np.radians(39.9))
     n = (np.radians(d.lat.values) - np.radians(39.9)) * 6371e3
