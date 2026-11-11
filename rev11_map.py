@@ -46,7 +46,12 @@ def fetch_log(password=None):
                f" AND t_us BETWEEN {a} AND {b} AND var_id IN ({','.join(map(str, ids))}) GROUP BY 1, 2")
         r = requests.post(U + '/api/v1/timeline/query', headers={'Authorization': 'Bearer ' + tok}, json={'sql': sql, 'max_rows': 200000}).json()
         pd.DataFrame(r['rows'], columns=r['columns']).pivot(index='t_us', columns='var_id', values='v').rename(columns=ids).ffill().to_csv(LOG)
-    d = pd.read_csv(LOG, index_col=0)
+    return load_log(LOG)
+
+
+def load_log(path):
+    """Cached 10 Hz log csv -> dict of arrays: unix time, east / north metres, unwrapped heading (cw from north), wheel speed."""
+    d = pd.read_csv(path, index_col=0)
     t = d.index.values / 1e6
     e = (np.radians(d.lon.values) - np.radians(-75.16)) * 6371e3 * np.cos(np.radians(39.9))
     n = (np.radians(d.lat.values) - np.radians(39.9)) * 6371e3
@@ -79,10 +84,10 @@ def wheel_angles(clip):
     res = np.array(res); np.save(out, res); return res
 
 
-def steer_offset(clip, around, span=1.5):
+def steer_offset(clip, around, span=1.5, steer=STEER):
     """Frame-accurate clock offset for one clip: logo angle x3 vs logged steering x3 (x3 cancels the triangle's 120 deg symmetry).
     The creationdate is whole seconds, so each clip needs its own offset."""
-    wa = wheel_angles(clip); st = pd.read_csv(STEER)
+    wa = wheel_angles(clip); st = pd.read_csv(steer)
     c0 = created(f'data/rev11/{clip}.MOV')
     offs = np.arange(around - span, around + span, 1 / 30)
     coh = [abs(np.exp(3j * (wa[:, 1] - np.interp(c0 + o + wa[:, 0], st.t_us.values / 1e6, np.radians(st.v.values)))).mean()) for o in offs]
@@ -220,12 +225,58 @@ def refine_head_yaw(g, t0, log, init=None, iters=3, span=np.radians(15), step=np
     return dyaw
 
 
+def turn_rates(clip):
+    """Per frame (30 fps): sideways rotation rate of the far ground and of the cockpit (rad / frame, + = right). Cached.
+    The cockpit rides with the car, the ground does not, so (ground - cockpit) is the car's own turn rate."""
+    out = f'data/rev11/{clip}_rates.npy'
+    if os.path.exists(out): return np.load(out)
+    f = f'data/rev11/{clip}.MOV'
+    w, h = map(int, subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', f], capture_output=True, text=True).stdout.split(','))
+    W = 640; H = int(round(max(w, h) / min(w, h) * W / 2) * 2); fx = F_PER_W * W
+    masks = [np.zeros((H, W), np.uint8) for _ in range(2)]
+    masks[0][int(.28 * H):int(.60 * H)] = 255; masks[1][int(.62 * H):int(.97 * H)] = 255
+    def rate(a, b, mask):
+        p0 = cv2.goodFeaturesToTrack(a, 300, 0.01, 7, mask=mask)
+        if p0 is None or len(p0) < 10: return np.nan
+        p1, st, _ = cv2.calcOpticalFlowPyrLK(a, b, p0, None, winSize=(21, 21), maxLevel=3)
+        ok = st[:, 0] == 1
+        return -np.median(p1[ok, 0, 0] - p0[ok, 0, 0]) / fx if ok.sum() >= 10 else np.nan
+    p = subprocess.Popen(['ffmpeg', '-v', 'error', '-i', f, '-vf', f'scale={W}:{H},format=gray', '-f', 'rawvideo', '-'], stdout=subprocess.PIPE)
+    prev, res = None, []
+    while len(buf := p.stdout.read(W * H)) == W * H:
+        g = np.frombuffer(buf, np.uint8).reshape(H, W)
+        res.append((np.nan, np.nan) if prev is None else (rate(prev, g, masks[0]), rate(prev, g, masks[1]))); prev = g
+    res = np.array(res); np.save(out, res); return res
+
+
+def joint_offset(clips, log, steer, offs=np.arange(-4000, 4000, 0.5)):
+    """One clock offset shared by several clips, when audio alone is ambiguous (a session repeats the same runs).
+    Per clip and offset, three independent scores -- steering-logo coherence, video car-turn-rate vs imu, loudness vs speed --
+    are z-scored and summed over signals and clips. Returns (best offset, its z, best z more than 30 s away)."""
+    st = pd.read_csv(steer); ts, sv = st.t_us.values / 1e6, np.radians(st.v.values)
+    imu = np.gradient(log['yaw'], log['t']); tot = np.zeros(len(offs)); n = np.zeros(len(offs))
+    for clip in clips:
+        c0, wa, rt = created(f'data/rev11/{clip}.MOV'), wheel_angles(clip), turn_rates(clip)
+        car = np.convolve(np.nan_to_num(rt[:, 0] - rt[:, 1]) * 30, np.ones(30) / 30, 'same'); tv = np.arange(len(car)) / 30
+        L = loudness(f'data/rev11/{clip}.MOV', 10); tl = np.arange(len(L)) / 10
+        S = np.full((len(offs), 3), np.nan)
+        for j, o in enumerate(offs):
+            tt = c0 + o + tv[::30]; i = np.searchsorted(ts, tt).clip(1, len(ts) - 1)
+            if np.abs(ts[i] - tt).max() > 0.5: continue                       # the whole clip must sit inside logged data
+            S[j, 0] = abs(np.exp(3j * (wa[:, 1] - np.interp(c0 + o + wa[:, 0], ts, sv))).mean())
+            r = np.interp(c0 + o + tv, log['t'], imu); S[j, 1] = np.corrcoef(car, r)[0, 1] if r.std() > 1e-3 else np.nan
+            sp = np.interp(c0 + o + tl, log['t'], log['speed']); S[j, 2] = np.corrcoef(L, sp)[0, 1] if sp.std() > 0.5 else np.nan
+        ok = ~np.isnan(S).all(1); tot[ok] += np.nansum((S - np.nanmean(S, 0)) / np.nanstd(S, 0), 1)[ok]; n[ok] += 1
+    J = np.where(n == len(clips), tot, np.nan); b = np.nanargmax(J)
+    return offs[b], J[b], np.nanmax(np.where(np.abs(offs - offs[b]) > 30, J, np.nan))
+
+
 def skidpad_rings(log, t0, t1):
     """Centres of the two skidpad circles from the GPS path (cw / ccw split by yaw rate, trimmed least squares)."""
     m = (log['t'] > t0) & (log['t'] < t1)
     rate = np.gradient(log['yaw'], log['t'])
     out = []
-    for s in (rate > 0.5, rate < -0.5):
+    for s in (rate > 0.8, rate < -0.8):                   # skidpad circles turn ~1.1 rad/s; entry / exit loops ~0.5
         x, y = log['e'][m & s], log['n'][m & s]; keep = np.ones(len(x), bool)
         for _ in range(5):
             c = np.linalg.lstsq(np.c_[2 * x, 2 * y, np.ones_like(x)][keep], (x * x + y * y)[keep], rcond=None)[0]
@@ -240,15 +291,15 @@ def ring_error(pts, rings):
     return np.min([np.abs(np.hypot(*(pts[:, :2] - c).T) - R) for c, _ in rings for R in (7.625, 10.625)], 0)
 
 
-def build_map(model, log, coarse=-82.3, head='cockpit+map'):
+def build_map(model, log, coarse=-82.3, head='cockpit+map', clips=CLIPS, steer=STEER):
     """All four clips -> (per-detection world points [east, north, colour], clustered cones, per-clip info).
     head: 'none' | 'cockpit' | 'cockpit+map' (how each frame's head yaw is set)."""
     pts, info = [], {}
-    for clip in CLIPS:
+    for clip in clips:
         det_f = f'data/rev11/{clip}_det.npy'
         if os.path.exists(det_f): det, cam = np.load(det_f), crop(clip)[1]
         else: det, cam = detect_clip(model, clip); np.save(det_f, det)
-        off, coh = steer_offset(clip, coarse)
+        off, coh = steer_offset(clip, coarse[clip] if isinstance(coarse, dict) else coarse, steer=steer)
         t0 = created(f'data/rev11/{clip}.MOV') + off
         g = ground(det, cam)
         dyaw = None
