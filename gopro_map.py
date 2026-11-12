@@ -1,0 +1,218 @@
+"""REV 11 GoPro footage (car-mounted, YouTube playlist) + car log -> cone map.
+
+The GoPro is bolted to the car looking forward, so unlike the glasses there is no head motion: camera heading = car heading,
+and the camera's tilt / height are fixed for a whole video. YouTube strips timestamps, so each video is synced to its day's
+log by its turn rate (far-scene flow) against the IMU yaw rate, minute by minute (uploads can be several GoPro chapters).
+"""
+import json, os, subprocess
+from dataclasses import replace
+import cv2, numpy as np, pandas as pd, requests, torch
+from geometry import Camera
+from real_samples import fit_horizon, SMALL
+from cone_det import decode
+
+DIR = 'data/rev11/GoPro'
+VIDEOS = {  # file stem -> log day (from the video titles)
+    '02_5_12_Endurance_Run': '2026-05-12', '03_5_2_Endurance_Testing_Owen': '2026-05-02', '04_4.9.26_0.75_endurance': '2026-04-09',
+    '05_3.22.26_Driver_Selection_-_JC': '2026-03-22', '06_3.22.26_Driver_Selection_-_Leshinskie': '2026-03-22',
+    '07_3.22.26_Driver_Selection_-_Theo': '2026-03-22', '08_3.22.26_Driver_Selection_-_Owen': '2026-03-22'}
+FPS, W, H = 10, 640, 352           # frames go 1280x720 -> 640x360 -> top 8 rows dropped -> 640x352 (no squash)
+
+
+def video(stem): return f'{DIR}/{stem}.mp4'
+
+
+def fetch_day(day, password=None):
+    """10 Hz lat / lon / yaw (circular mean) / pitch for every logged session that day (cached); speed from the gps track."""
+    out = f'data/rev11/log_{day}.csv'
+    if not os.path.exists(out):
+        U = 'https://dataserver.pennelectricracing.com'
+        tok = requests.post(U + '/api/v1/auth/team-internal-programmatic/token', json={'password': password or os.environ['PER_PW']}).json()['token']
+        q = lambda sql: requests.post(U + '/api/v1/timeline/query', headers={'Authorization': 'Bearer ' + tok}, json={'sql': sql, 'max_rows': 2000000}).json()
+        ids = {234069: 'lat', 234070: 'lon', 234085: 'yaw', 234083: 'pitch'}
+        a, b = [int(pd.Timestamp(f'{day} {h}', tz='UTC').timestamp() * 1e6) for h in ('00:00', '23:59:59')]
+        v = 'CASE WHEN var_id = 234085 THEN degrees(atan2(avg(sin(radians(value))), avg(cos(radians(value))))) ELSE avg(value) END'
+        r = q(f"SELECT time_bucket(100000, t_us) t_us, var_id, {v} v FROM timeline_samples WHERE t_us BETWEEN {a} AND {b}"
+              f" AND var_id IN ({','.join(map(str, ids))}) GROUP BY 1, 2")
+        if 'error' in r or r.get('truncated'): raise RuntimeError(r.get('error', 'truncated'))
+        pd.DataFrame(r['rows'], columns=r['columns']).pivot(index='t_us', columns='var_id', values='v').rename(columns=ids).to_csv(out)
+    d = pd.read_csv(out, index_col=0).dropna(subset=['lat', 'lon', 'yaw'])
+    d = d[(d.lat != 0) & (d.lon != 0)]
+    d = d[(abs(d.lat - d.lat.median()) < 0.01) & (abs(d.lon - d.lon.median()) < 0.01)]
+    t = d.index.values / 1e6
+    lat0, lon0 = np.radians(d.lat.median()), np.radians(d.lon.median())
+    e, n = (np.radians(d.lon.values) - lon0) * 6371e3 * np.cos(lat0), (np.radians(d.lat.values) - lat0) * 6371e3
+    # speed from the position track: wheel-speed channels are not in every log era
+    sp = np.hypot(np.gradient(e, t), np.gradient(n, t)); sp[np.r_[np.diff(t) > 1, False] | np.r_[False, np.diff(t) > 1]] = 0
+    return dict(t=t, e=e, n=n, yaw=np.unwrap(np.radians(d.yaw.values)),
+                pitch=np.radians(d.pitch.ffill().fillna(0).values) if 'pitch' in d else np.zeros(len(t)),
+                speed=np.convolve(sp, np.ones(5) / 5, 'same'))
+
+
+def frames(stem, fps=FPS, gray=False):
+    """Yield (t_video, frame) at fps: 640x352 rgb, or 640x352 gray."""
+    fmt, ch = ('gray', 1) if gray else ('rgb24', 3)
+    p = subprocess.Popen(['ffmpeg', '-v', 'error', '-i', video(stem), '-vf', f'fps={fps},scale=640:360,crop=640:352:0:8', '-pix_fmt', fmt,
+                          '-f', 'rawvideo', '-'], stdout=subprocess.PIPE)
+    k, n = 0, W * H * ch
+    while len(buf := p.stdout.read(n)) == n:
+        yield k / fps, np.frombuffer(buf, np.uint8).reshape((H, W) if gray else (H, W, 3)); k += 1
+
+
+def turn_rate(stem):
+    """Far-scene sideways flow per frame (px / frame at 10 fps), median over tracked points just below the horizon band. Cached.
+    For a car-fixed camera this is focal_px * car yaw rate / fps (distant points move by rotation only)."""
+    out = f'data/rev11/{stem}_flow.npy'
+    if os.path.exists(out): return np.load(out)
+    mask = np.zeros((H, W), np.uint8); mask[int(.25 * H):int(.42 * H)] = 255     # far ground just below the horizon, above the car
+    prev, res = None, []
+    for _, g in frames(stem, gray=True):
+        r = np.nan
+        if prev is not None and (p0 := cv2.goodFeaturesToTrack(prev, 300, 0.01, 7, mask=mask)) is not None and len(p0) >= 10:
+            p1, st, _ = cv2.calcOpticalFlowPyrLK(prev, g, p0, None, winSize=(21, 21), maxLevel=3)
+            ok = st[:, 0] == 1
+            if ok.sum() >= 10: r = -np.median(p1[ok, 0, 0] - p0[ok, 0, 0])
+        res.append(r); prev = g
+    res = np.array(res); np.save(out, res); return res
+
+
+def sync(stem, log, win=60, step=30):
+    """Piecewise clock offset (log time = offset + video time): for each `win` s window of the video, the offset that best
+    correlates its turn rate with the IMU yaw rate anywhere in the day's log (FFT cross-correlation at 10 Hz).
+    Returns rows [video t centre, offset, correlation]."""
+    flow = np.nan_to_num(turn_rate(stem))
+    tg = np.arange(log['t'][0], log['t'][-1], 1 / FPS)                          # day log on a regular 10 Hz grid
+    rate = np.interp(tg, log['t'], np.gradient(log['yaw'], log['t']))
+    gap = np.interp(tg, log['t'][1:], np.diff(log['t'])) > 1                     # no data -> zero, never matches
+    rate[gap] = 0
+    out = []
+    for s in range(0, len(flow) - win * FPS, step * FPS):
+        x = flow[s:s + win * FPS]
+        if x.std() < 1e-3: continue
+        x = (x - x.mean()) / x.std()
+        n = len(rate) + len(x)
+        c = np.fft.irfft(np.fft.rfft(rate, n) * np.conj(np.fft.rfft(x, n)), n)[:len(rate) - len(x)]
+        # normalise by the log window's energy so quiet stretches can't win
+        e = np.sqrt(np.convolve(rate ** 2, np.ones(len(x)), 'valid')[:len(c)] + 1e-9) * np.sqrt(len(x))
+        k = int(np.argmax(c / e))
+        out.append((s / FPS + win / 2, tg[k] - s / FPS, (c / e)[k]))
+    return np.array(out)
+
+
+CAR = (0.28 * W, 0.70 * W, 0.62 * H)                 # the car's own nose / roll hoop: x range and top row of the bottom-centre block
+
+
+@torch.no_grad()
+def detect(model, stem, thresh=0.4):
+    """Detections at 10 fps, cached: rows [t_video, u_foot, v_foot, h_px, colour, score]. Boxes on the car's body are dropped."""
+    out = f'data/rev11/{stem}_det.npy'
+    if os.path.exists(out): return np.load(out)
+    dev, res = next(model.parameters()).device, []
+    for t, im in frames(stem):
+        d = decode(*model(torch.tensor(im, dtype=torch.float32, device=dev).permute(2, 0, 1)[None]), thresh=thresh)[0].cpu().numpy()
+        for x0, y0, x1, y1, s, c in d:
+            u = (x0 + x1) / 2
+            if CAR[0] < u < CAR[1] and y1 > CAR[2]: continue
+            res.append((t, u, y1, y1 - y0, c, s))
+    res = np.array(res).reshape(-1, 6); np.save(out, res); return res
+
+
+def calibrate(stem, log, offset, det):
+    """Fixed-mount camera: focal length from turn rate (far-scene flow px/frame = f * imu yaw rate / fps), then one horizon row and
+    camera height from every cone sighting in the video at once (car pitch from the imu shifts the horizon per frame)."""
+    flow = turn_rate(stem); tv = np.arange(len(flow)) / FPS
+    rate = np.interp(offset(tv), log['t'], np.gradient(log['yaw'], log['t'])) / FPS
+    ok = np.isfinite(flow) & (np.abs(rate) > 0.005) & (np.abs(rate) < 0.15)
+    f = np.median(flow[ok] / rate[ok])
+    p = np.interp(offset(det[:, 0]), log['t'], log['pitch'])
+    v = det[:, 2] + f * (p - np.median(p))                       # undo car pitch: as if every frame had the median pitch
+    v_h, h, inl = fit_horizon(v, det[:, 3], SMALL)
+    return Camera(fx=f, fy=f, cx=W / 2, cy=H / 2, width=W, height=H, h=h, pitch=np.arctan((H / 2 - v_h) / f)), np.median(p), inl.mean()
+
+
+def to_world(det, cam, p0, log, offset, max_range=15):
+    """Detections -> world [east, north, colour, t_log] with the car pose; the camera points where the car points."""
+    t = offset(det[:, 0])
+    pitch = cam.pitch + (np.interp(t, log['t'], log['pitch']) - p0)       # nose-down car = camera tilted down more
+    xy = np.full((len(det), 2), np.nan)
+    for tv in np.unique(det[:, 0]):                                       # one pitch per frame
+        m = det[:, 0] == tv; xy[m] = cam.ground_point(det[m, 1:3], pitch[m][0])
+    ok = np.isfinite(xy).all(1) & (xy[:, 0] > 0) & (np.hypot(*xy.T) < max_range) & (np.interp(t, log['t'], log['speed']) > 2)
+    xy, t, c = xy[ok], t[ok], det[ok, 4]
+    th, E, N = np.interp(t, log['t'], log['yaw']), np.interp(t, log['t'], log['e']), np.interp(t, log['t'], log['n'])
+    return np.c_[E + xy[:, 0] * np.sin(th) - xy[:, 1] * np.cos(th), N + xy[:, 0] * np.cos(th) + xy[:, 1] * np.sin(th), c, t]
+
+
+def chapters(spans):
+    """Piecewise offset from [(video_t0, video_t1, offset), ...] -> (offset function, mask function for synced video times)."""
+    def offset(tv):
+        tv = np.asarray(tv, float); o = np.full(tv.shape, np.nan)
+        for a, b, off in spans: o[(tv >= a) & (tv < b)] = off
+        return o + tv
+    return offset, lambda tv: np.isfinite(offset(tv))
+
+
+def build(model, stem, log, spans, max_range=15):
+    """Synced detections of one video -> (world sightings [east, north, colour, t_log], camera)."""
+    offset, synced = chapters(spans)
+    det = detect(model, stem); det = det[synced(det[:, 0])]
+    cam, p0, _ = calibrate(stem, log, offset, det)
+    return to_world(det, cam, p0, log, offset, max_range), cam
+
+
+def place(det, log, offset, x, p0, max_range=15):
+    """Detections -> world [east, north, colour, t_log] with a self-calibrated camera x = (focal px, k1 radial distortion,
+    height m, pitch rad, camera metres ahead of the gps point). Car pitch from the imu tilts the camera per frame."""
+    f, k1, h, pitch, dx = x
+    t = offset(det[:, 0])
+    xd, yd = (det[:, 1] - W / 2) / f, (det[:, 2] - H / 2) / f
+    s = 1 + k1 * (xd * xd + yd * yd); X, Y = xd * s, yd * s                      # one-step radial undistortion
+    pt = pitch + np.interp(t, log['t'], log['pitch']) - p0
+    rx, ry, rz = np.cos(pt) - Y * np.sin(pt), -X, -np.sin(pt) - Y * np.cos(pt)   # ray in the car frame (x fwd, y left, z up)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        lam = np.where(rz < 0, -h / rz, np.nan)
+    fw, lf = rx * lam, ry * lam
+    ok = np.isfinite(fw) & (fw > 0) & (np.hypot(fw, lf) < max_range) & (np.interp(t, log['t'], log['speed']) > 2)
+    t, fw, lf, c = t[ok], fw[ok], lf[ok], det[ok, 4]
+    th, E, N = np.interp(t, log['t'], log['yaw']), np.interp(t, log['t'], log['e']), np.interp(t, log['t'], log['n'])
+    E, N = E + dx * np.sin(th), N + dx * np.cos(th)
+    return np.c_[E + fw * np.sin(th) - lf * np.cos(th), N + fw * np.cos(th) + lf * np.sin(th), c, t]
+
+
+def self_calibrate(det, log, offset, x0, p0, fit_mask):
+    """Camera model that makes sightings of the same cone from different passes agree (no ground truth): minimise the
+    median distance from each sighting to the nearest same-colour sighting > 8 s away. Fit only on `fit_mask` times."""
+    from scipy.optimize import minimize
+    from scipy.spatial import cKDTree
+    def spread(x, sel):
+        w = place(det, log, offset, x, p0); w = w[sel(w[:, 3])]
+        d, i = cKDTree(w[:, :2]).query(w[:, :2], k=40, distance_upper_bound=4); i = np.minimum(i, len(w) - 1)
+        good = (d < 4) & (w[i, 2] == w[:, 2:3]) & (np.abs(w[i, 3] - w[:, 3:4]) > 8)
+        return np.median(np.where(good, d, 4).min(1))
+    steps = np.array([40, 0.15, 0.3, 0.05, 0.8])
+    simplex = np.vstack([x0] + [x0 + np.eye(5)[k] * steps[k] for k in range(5)])
+    x = minimize(lambda x: spread(x, fit_mask), x0, method='Nelder-Mead', options=dict(maxiter=400, xatol=1e-3, fatol=1e-4, initial_simplex=simplex)).x
+    return x, spread
+
+
+def plot_track(log, w, cones, t0, t1, title=''):
+    """Top-down track map (driven path, every sighting, mapped cones) + the same in 3d on a true-scale ground plane."""
+    import matplotlib.pyplot as plt
+    m = (log['t'] > t0) & (log['t'] < t1) & (log['speed'] > 2)
+    e, n = log['e'][m], log['n'][m]
+    col = np.array(['tab:blue', 'gold', 'darkorange'])
+    fig = plt.figure(figsize=(18, 9)); fig.suptitle(title)
+    ax = fig.add_subplot(1, 2, 1)
+    ax.plot(e, n, '-', c='0.6', lw=.3, label='car path (gps, every lap)')
+    ax.scatter(w[:, 0], w[:, 1], s=1, c=col[w[:, 2].astype(int)], alpha=.15)
+    ax.scatter(cones[:, 0], cones[:, 1], c=col[cones[:, 2].astype(int)], marker='^', s=30, edgecolors='k', lw=.4, zorder=3, label='mapped cones')
+    ax.set_aspect('equal'); ax.set_xlabel('east (m)'); ax.set_ylabel('north (m)'); ax.legend(loc='upper right')
+    ax3 = fig.add_subplot(1, 2, 2, projection='3d')
+    ax3.plot(e, n, 0, '-', c='0.6', lw=.3)
+    k = np.linspace(0, 2 * np.pi, 10); h, rb = 0.325 * 4, 0.114 * 4              # cones drawn 4x real size so they show
+    for x, y, c, _ in cones:
+        ax3.plot_trisurf(np.r_[x + rb * np.cos(k), x], np.r_[y + rb * np.sin(k), y], np.r_[np.zeros(10), h], color=col[int(c)], linewidth=0)
+    span = max(np.ptp(e), np.ptp(n))
+    ax3.set_xlim(e.mean() - span / 2, e.mean() + span / 2); ax3.set_ylim(n.mean() - span / 2, n.mean() + span / 2); ax3.set_zlim(0, span / 8)
+    ax3.set_box_aspect((1, 1, 1 / 8)); ax3.view_init(45, -60); ax3.set_xlabel('east (m)'); ax3.set_ylabel('north (m)')
+    return fig

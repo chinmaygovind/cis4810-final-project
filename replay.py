@@ -23,7 +23,7 @@ cols = np.array(['tab:blue', 'gold', 'darkorange'])
 clips, W_all, T_all = [], [], []
 for ci, (clip, coarse) in enumerate(cfg['clips'].items()):
     off, _ = R.steer_offset(clip, coarse, steer=cfg['steer'])
-    t0 = R.created(f'data/rev11/{clip}.MOV') + off
+    t0 = R.created(R.video(clip)) + off
     (_, r0, _), cam = R.crop(clip)
     det = np.load(f'data/rev11/{clip}_det.npy')
     g = R.ground(det, cam, max_range=6)
@@ -46,7 +46,7 @@ enc = subprocess.Popen(['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_f
                         '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '23', out], stdin=subprocess.PIPE)
 a = np.linspace(0, 2 * np.pi, 200); n_frames = 0
 for ci, c in enumerate(clips):
-    f = f"data/rev11/{c['name']}.MOV"
+    f = R.video(c['name'])
     w0, h0 = map(int, subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', f], capture_output=True, text=True).stdout.split(','))
     PW, PH = min(w0, h0), max(w0, h0); VH = 720; VW = int(round(PW * VH / PH / 2) * 2); s_crop, s_vid = 640 / PW, VH / PH
     src = subprocess.Popen(['ffmpeg', '-v', 'error', '-i', f, '-vf', f'fps={R.FPS},scale={VW}:{VH}', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'], stdout=subprocess.PIPE)

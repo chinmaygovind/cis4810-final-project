@@ -19,6 +19,10 @@ STEER = 'data/rev11/steer_jun9_session1614.csv'      # ludwig.steeringWheel.angl
 BAND = (0.236, 0.651)        # rows of the tall frame kept: below the cap brim, above the cockpit (aspect 640:352)
 F_PER_W = 0.695              # focal length / frame width: 100 deg diagonal fov on a 3:4 frame (Ray-Ban Meta spec)
 FPS = 10
+VIDEOS = 'data/rev11/MetaGlasses'                 # the Ray-Ban Meta clips (caches stay in data/rev11)
+
+
+def video(clip): return f'{VIDEOS}/{clip}.MOV'
 
 
 def created(f):
@@ -64,7 +68,7 @@ def wheel_angles(clip):
     """Steering-wheel logo angle (mod 120 deg) per frame at 30 fps, where the white outline triangle is visible. Cached."""
     out = f'data/rev11/{clip}_wheel.npy'
     if os.path.exists(out): return np.load(out)
-    f = f'data/rev11/{clip}.MOV'
+    f = video(clip)
     w, h = map(int, subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', f], capture_output=True, text=True).stdout.split(','))
     W = 640; H = int(round(max(w, h) / min(w, h) * W / 2) * 2)
     p = subprocess.Popen(['ffmpeg', '-v', 'error', '-i', f, '-vf', f'scale={W}:{H}', '-pix_fmt', 'bgr24', '-f', 'rawvideo', '-'], stdout=subprocess.PIPE)
@@ -90,7 +94,7 @@ def steer_offset(clip, around, span=1.5, steer=STEER):
     """Frame-accurate clock offset for one clip: logo angle x3 vs logged steering x3 (x3 cancels the triangle's 120 deg symmetry).
     The creationdate is whole seconds, so each clip needs its own offset."""
     wa = wheel_angles(clip); st = pd.read_csv(steer)
-    c0 = created(f'data/rev11/{clip}.MOV')
+    c0 = created(video(clip))
     offs = np.arange(around - span, around + span, 1 / 30)
     coh = [abs(np.exp(3j * (wa[:, 1] - np.interp(c0 + o + wa[:, 0], st.t_us.values / 1e6, np.radians(st.v.values)))).mean()) for o in offs]
     return offs[int(np.argmax(coh))], max(coh)
@@ -98,7 +102,7 @@ def steer_offset(clip, around, span=1.5, steer=STEER):
 
 def sync(log):
     """One clock offset shared by all clips: coarse at 2 Hz over +-300 s, then refined at 10 Hz to 0.1 s."""
-    clips = {c: (created(f'data/rev11/{c}.MOV'), loudness(f'data/rev11/{c}.MOV', 2), loudness(f'data/rev11/{c}.MOV', 10)) for c in CLIPS}
+    clips = {c: (created(video(c)), loudness(video(c), 2), loudness(video(c), 10)) for c in CLIPS}
     def mean_corr(offs, k, hz):
         return np.nanmean([[np.corrcoef(np.interp(c0 + o + np.arange(len(L[k])) / hz, log['t'], log['speed']), L[k])[0, 1] for o in offs]
                            for c0, *L in clips.values()], 0)
@@ -111,7 +115,7 @@ def sync(log):
 
 def crop(clip):
     """The ground band of a tall frame as (W, r0, r1) plus the pinhole camera of the 640x352 crop."""
-    f = f'data/rev11/{clip}.MOV'
+    f = video(clip)
     w, h = map(int, subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', f], capture_output=True, text=True).stdout.split(','))
     W, H = min(w, h), max(w, h)                 # ffmpeg applies the rotation tag, so decoded frames are portrait
     r0 = int(BAND[0] * H); s = 640 / W
@@ -120,7 +124,7 @@ def crop(clip):
 
 def frames(clip):
     """Yield (t_video, crop (352, 640, 3) uint8, cam) at FPS; the crop keeps the frame's aspect, so pixels stay square."""
-    f = f'data/rev11/{clip}.MOV'
+    f = video(clip)
     (W, r0, r1), cam = crop(clip)
     p = subprocess.Popen(['ffmpeg', '-v', 'error', '-i', f, '-vf', f'fps={FPS},crop={W}:{r1 - r0}:0:{r0},scale=640:352', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'], stdout=subprocess.PIPE)
     k = 0
@@ -191,7 +195,7 @@ def cockpit_yaw(clip, cache_dir='data/rev11'):
     is the head turning (+ = looking right). Median flow of tracked cockpit points (hands are outliers), summed. Cached."""
     out = f'{cache_dir}/{clip}_cockpit_yaw.npy'
     if os.path.exists(out): return np.load(out)
-    f = f'data/rev11/{clip}.MOV'
+    f = video(clip)
     w, h = map(int, subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', f], capture_output=True, text=True).stdout.split(','))
     W = 640; H = int(round(max(w, h) / min(w, h) * W / 2) * 2); fx = F_PER_W * W
     mask = np.zeros((H, W), np.uint8); mask[int(.62 * H):int(.97 * H)] = 255
@@ -232,7 +236,7 @@ def turn_rates(clip):
     The cockpit rides with the car, the ground does not, so (ground - cockpit) is the car's own turn rate."""
     out = f'data/rev11/{clip}_rates.npy'
     if os.path.exists(out): return np.load(out)
-    f = f'data/rev11/{clip}.MOV'
+    f = video(clip)
     w, h = map(int, subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', f], capture_output=True, text=True).stdout.split(','))
     W = 640; H = int(round(max(w, h) / min(w, h) * W / 2) * 2); fx = F_PER_W * W
     masks = [np.zeros((H, W), np.uint8) for _ in range(2)]
@@ -258,9 +262,9 @@ def joint_offset(clips, log, steer, offs=np.arange(-4000, 4000, 0.5)):
     st = pd.read_csv(steer); ts, sv = st.t_us.values / 1e6, np.radians(st.v.values)
     imu = np.gradient(log['yaw'], log['t']); tot = np.zeros(len(offs)); n = np.zeros(len(offs))
     for clip in clips:
-        c0, wa, rt = created(f'data/rev11/{clip}.MOV'), wheel_angles(clip), turn_rates(clip)
+        c0, wa, rt = created(video(clip)), wheel_angles(clip), turn_rates(clip)
         car = np.convolve(np.nan_to_num(rt[:, 0] - rt[:, 1]) * 30, np.ones(30) / 30, 'same'); tv = np.arange(len(car)) / 30
-        L = loudness(f'data/rev11/{clip}.MOV', 10); tl = np.arange(len(L)) / 10
+        L = loudness(video(clip), 10); tl = np.arange(len(L)) / 10
         S = np.full((len(offs), 3), np.nan)
         for j, o in enumerate(offs):
             tt = c0 + o + tv[::30]; i = np.searchsorted(ts, tt).clip(1, len(ts) - 1)
@@ -303,7 +307,7 @@ def build_map(model, log, coarse=-82.3, head='cockpit+map', clips=CLIPS, steer=S
         if os.path.exists(det_f): det, cam = np.load(det_f), crop(clip)[1]
         else: det, cam = detect_clip(model, clip); np.save(det_f, det)
         off, coh = steer_offset(clip, coarse[clip] if isinstance(coarse, dict) else coarse, steer=steer)
-        t0 = created(f'data/rev11/{clip}.MOV') + off
+        t0 = created(video(clip)) + off
         g = ground(det, cam, max_range)
         dyaw = None
         if head != 'none':
