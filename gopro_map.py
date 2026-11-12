@@ -107,12 +107,13 @@ CAR = (0.28 * W, 0.70 * W, 0.62 * H)                 # the car's own nose / roll
 
 
 @torch.no_grad()
-def detect(model, stem, thresh=0.4):
-    """Detections at 10 fps, cached: rows [t_video, u_foot, v_foot, h_px, colour, score]. Boxes on the car's body are dropped."""
-    out = f'data/rev11/{stem}_det.npy'
+def detect(model, stem, thresh=0.4, fps=FPS):
+    """Detections at `fps` (10 or the video's full 30), cached: rows [t_video, u_foot, v_foot, h_px, colour, score].
+    Boxes on the car's body are dropped."""
+    out = f'data/rev11/{stem}_det.npy' if fps == FPS else f'data/rev11/{stem}_det{fps}.npy'
     if os.path.exists(out): return np.load(out)
     dev, res = next(model.parameters()).device, []
-    for t, im in frames(stem):
+    for t, im in frames(stem, fps=fps):
         d = decode(*model(torch.tensor(im, dtype=torch.float32, device=dev).permute(2, 0, 1)[None]), thresh=thresh)[0].cpu().numpy()
         for x0, y0, x1, y1, s, c in d:
             u = (x0 + x1) / 2
@@ -180,7 +181,43 @@ def place(det, log, offset, x, p0, max_range=15):
     t, fw, lf, c = t[ok], fw[ok], lf[ok], det[ok, 4]
     th, E, N = np.interp(t, log['t'], log['yaw']), np.interp(t, log['t'], log['e']), np.interp(t, log['t'], log['n'])
     E, N = E + dx * np.sin(th), N + dx * np.cos(th)
-    return np.c_[E + fw * np.sin(th) - lf * np.cos(th), N + fw * np.cos(th) + lf * np.sin(th), c, t]
+    return np.c_[E + fw * np.sin(th) - lf * np.cos(th), N + fw * np.cos(th) + lf * np.sin(th), c, t, np.hypot(fw, lf)]
+
+
+def tracks(w, gate=1.5, idle=0.6):
+    """Follow each cone through one pass: a sighting joins the open track of its colour whose estimate is within `gate` m and
+    that was updated in the last `idle` s, else it starts a new track. Each track's position is the 1/range^2-weighted mean of
+    its sightings (distance error grows with range^2, so the close-up views dominate).
+    w rows [east, north, colour, t, range] -> track rows [east, north, colour, t_first, t_last, n, min_range, weight]."""
+    w = w[np.argsort(w[:, 3])]; out, open_ = [], []          # open track: [sum_wx, sum_wy, sum_w, colour, t_first, t_last, n, min_range]
+    for e, n, c, t, r in w:
+        wt = 1 / max(r, 1.0) ** 2
+        open_ = [k for k in open_ if t - k[5] <= idle or out.append(k)]
+        best, bd = None, gate
+        for k in open_:
+            if k[3] != c: continue
+            d = np.hypot(k[0] / k[2] - e, k[1] / k[2] - n)
+            if d < bd: best, bd = k, d
+        if best is None: open_.append([wt * e, wt * n, wt, c, t, t, 1, r])
+        else: best[0] += wt * e; best[1] += wt * n; best[2] += wt; best[5] = t; best[6] += 1; best[7] = min(best[7], r)
+    out += open_
+    return np.array([[k[0] / k[2], k[1] / k[2], k[3], k[4], k[5], k[6], k[7], k[2]] for k in out]).reshape(-1, 8)
+
+
+def cones_from_tracks(tr, r=1.0, min_passes=2, min_frames=3):
+    """Merge per-pass tracks into cones: greedy, colour-aware, weighted by each track's total weight. A cone is confirmed
+    once it was seen on >= min_passes separate passes (tracks of >= min_frames sightings).
+    -> rows [east, north, colour, passes, t_confirmed, t_first_seen]."""
+    tr = tr[tr[:, 5] >= min_frames]; left = np.ones(len(tr), bool); out = []
+    for i in np.argsort(-tr[:, 7]):                           # strongest tracks seed the cones
+        if not left[i]: continue
+        m = left & (tr[:, 2] == tr[i, 2]) & (np.hypot(tr[:, 0] - tr[i, 0], tr[:, 1] - tr[i, 1]) < r)
+        wt = tr[m, 7]; e, n = (tr[m, 0] * wt).sum() / wt.sum(), (tr[m, 1] * wt).sum() / wt.sum()
+        m = left & (tr[:, 2] == tr[i, 2]) & (np.hypot(tr[:, 0] - e, tr[:, 1] - n) < r)
+        wt = tr[m, 7]; e, n = (tr[m, 0] * wt).sum() / wt.sum(), (tr[m, 1] * wt).sum() / wt.sum()
+        left &= ~m
+        if m.sum() >= min_passes: out.append((e, n, tr[i, 2], m.sum(), np.sort(tr[m, 4])[min_passes - 1], tr[m, 3].min()))
+    return np.array(out).reshape(-1, 6)
 
 
 def self_calibrate(det, log, offset, x0, p0, fit_mask):

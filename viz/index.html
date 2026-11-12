@@ -60,10 +60,10 @@
 <div id="stats" class="glass">
   <div class="stat"><div class="k">Speed</div><div class="v" id="sSpeed">0<small>km/h</small></div></div>
   <div class="stat"><div class="k">In view</div><div class="v" id="sView">0</div></div>
-  <div class="stat"><div class="k">Sightings</div><div class="v" id="sSight">0</div></div>
+  <div class="stat"><div class="k">Pass estimates</div><div class="v" id="sSight">0</div></div>
   <div class="stat"><div class="k">Cones mapped</div><div class="v" id="sCones">0</div></div>
 </div>
-<div id="legend" class="glass"><span><i class="dot" style="background:var(--blue)"></i>blue</span><span><i class="dot" style="background:var(--yellow)"></i>yellow</span><span><i class="dot" style="background:var(--orange)"></i>orange</span><span>ghost = seen · solid = confirmed (<span id="minHits">20</span> sightings)</span></div>
+<div id="legend" class="glass"><span><i class="dot" style="background:var(--blue)"></i>blue</span><span><i class="dot" style="background:var(--yellow)"></i>yellow</span><span><i class="dot" style="background:var(--orange)"></i>orange</span><span>dot = one pass's estimate · ghost = seen once · solid = confirmed on 2 passes</span></div>
 <div id="cams" class="glass pills"></div>
 <div id="help" class="glass"><kbd>space</kbd> play · <kbd>1</kbd>–<kbd>5</kbd> camera · <kbd>←</kbd><kbd>→</kbd> 10 s · <kbd>V</kbd> video · drag to look around</div>
 <div id="video" class="glass"><div class="wrap"><video id="vid" muted playsinline preload="auto"></video><canvas id="ov"></canvas></div><div class="cap"><span>GOPRO · LIVE DETECTIONS</span><span id="vidState" class="live">● SYNCED</span></div></div>
@@ -111,21 +111,21 @@ const radial = (inner, outer, a = 1) => { const c = document.createElement('canv
 // ---------- camera ----------
 const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, .05, 1200); camera.position.set(0, 60, 80);
 const controls = new OrbitControls(camera, renderer.domElement); controls.enableDamping = true; controls.dampingFactor = .08; controls.maxPolarAngle = Math.PI * .49;
-addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); if (R) R.sightMat.uniforms.uScale.value = innerHeight * renderer.getPixelRatio() / 2; });
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
 
 // ---------- the car: REV11 from car-explorer, livery baked in, slimmed to ~130k triangles (tools/lighten.mjs) ----------
 const boot = (p, msg) => { $('pb').style.width = (p * 100).toFixed(0) + '%'; if (msg) $('bootMsg').textContent = msg; };
 const loader = new GLTFLoader(); loader.setMeshoptDecoder(MeshoptDecoder);
-const car = new THREE.Group(), body = new THREE.Group(); car.add(body); scene.add(car); const CAR_AHEAD = .9;
-const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: radial('255,70,70', '255,40,40', 1), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending })); halo.position.set(0, 1, CAR_AHEAD); car.add(halo);
+const car = new THREE.Group(), body = new THREE.Group(); car.add(body); scene.add(car);
+let carModel = null, carCZ = 0;
+const QS = new URLSearchParams(location.search), GOPRO_Z = +(QS.get('camz') ?? 0);   // gopro position along the car, metres from the rear axle (CAD frame)
+const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: radial('255,70,70', '255,40,40', 1), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending })); halo.position.set(0, 1, 0); car.add(halo);
 { const g = (await loader.loadAsync('assets/rev11_light.glb', e => e.total && boot(.8 * e.loaded / e.total, 'Loading the REV11…'))).scene;
   g.traverse(o => { if (!o.isMesh) return; if (!o.geometry.attributes.normal) o.geometry = toCreasedNormals(o.geometry, THREE.MathUtils.degToRad(35)); o.material.side = THREE.DoubleSide; });
-  const bb = new THREE.Box3().setFromObject(g), c = bb.getCenter(new THREE.Vector3());
-  // +z = nose. The GoPro sees the whole car from behind, so it sits behind the rear wing; self-calibration puts it 1.1 m behind the
-  // gps point, so the car's centre is drawn 0.9 m ahead of the gps point (camera ~0.55 m behind the rear wing)
-  g.position.set(-c.x, -bb.min.y, -c.z + CAR_AHEAD); body.add(g);
+  const bb = new THREE.Box3().setFromObject(g, true), c = bb.getCenter(new THREE.Vector3());   // precise: quantised meshes' rotated boxes overshoot by 0.4 m
+  g.position.set(-c.x, -bb.min.y, 0); body.add(g); carModel = g; carCZ = c.z;   // +z = nose; z = 0 is the rear axle
   const shadow = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 3.9), new THREE.MeshBasicMaterial({ map: radial('0,0,0', '0,0,0', .75), transparent: true, depthWrite: false }));
-  shadow.rotation.x = -Math.PI / 2; shadow.position.set(0, .01, CAR_AHEAD); car.add(shadow); }
+  shadow.rotation.x = -Math.PI / 2; shadow.position.y = .01; car.add(shadow); window.__shadow = shadow; }
 
 // ---------- cone: FSAE small cone with its stripe, shared by every instance ----------
 const coneGeo = (() => { const prof = [[0, 0], [.114, 0], [.114, .025], [.1, .025], [.1, .03], [.025, .325], [0, .325]].map(([r, y]) => new THREE.Vector2(r, y));
@@ -140,7 +140,8 @@ const coneMat = (c, ghost) => { const m = new THREE.MeshLambertMaterial({ color:
   return m; };
 
 // ---------- run state ----------
-let R = null, T = 0, playing = false, rate = 4, mode = 'chase', lastFrame = -1;
+let R = null, T = 0, playing = false, rate = 1, mode = 'chase', lastFrame = -1;
+addEventListener('resize', () => { if (R) R.sightMat.uniforms.uScale.value = innerHeight * renderer.getPixelRatio() / 2; });
 const runGroup = new THREE.Group(); scene.add(runGroup);
 const v3 = new THREE.Vector3(), q0 = new THREE.Quaternion(), m4 = new THREE.Matrix4(), s3 = new THREE.Vector3();
 const vid = $('vid'), ov = $('ov'), octx = ov.getContext('2d');
@@ -178,10 +179,21 @@ async function loadRun(name) {
     const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.BufferAttribute(col, 3)); g.setAttribute('t', new THREE.BufferAttribute(tt, 1));
     R.sightMat = new THREE.ShaderMaterial({ transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, uniforms: { uT: { value: 0 }, uScale: { value: innerHeight * renderer.getPixelRatio() / 2 } },
       vertexShader: `attribute float t; attribute vec3 color; uniform float uT, uScale; varying vec3 vC; varying float vA;
-        void main(){ float age = uT - t; vA = age < 0. ? 0. : .3 + .9 * exp(-age * 1.4); vC = color;
-          vec4 mv = modelViewMatrix * vec4(position, 1.); gl_PointSize = age < 0. ? 0. : max(2., (.2 + .6 * exp(-age * 2.5)) * uScale / -mv.z); gl_Position = projectionMatrix * mv; }`,
+        void main(){ float age = uT - t; vA = age < 0. ? 0. : .9 * exp(-age * 2.2); vC = color;
+          vec4 mv = modelViewMatrix * vec4(position, 1.); gl_PointSize = age < 0. || vA < .01 ? 0. : (.12 + .4 * exp(-age * 2.5)) * uScale / -mv.z; gl_Position = projectionMatrix * mv; }`,
       fragmentShader: `varying vec3 vC; varying float vA; void main(){ float d = length(gl_PointCoord - .5); if (d > .5) discard; gl_FragColor = vec4(vC * 1.3, vA * smoothstep(.5, 0., d)); }` });
     const pts = new THREE.Points(g, R.sightMat); pts.frustumCulled = false; runGroup.add(pts); }
+  // one dot per cone per pass: the 1/range^2-weighted estimate of that pass (gopro_map.tracks)
+  { const K = R.tracks, n = K.x.length, pos = new Float32Array(n * 3), col = new Float32Array(n * 3), tt = new Float32Array(n);
+    for (let i = 0; i < n; i++) { pos[i * 3] = K.x[i]; pos[i * 3 + 1] = .05; pos[i * 3 + 2] = K.z[i]; COLS[K.c[i]].toArray(col, i * 3); tt[i] = K.t[i]; }
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.BufferAttribute(col, 3)); g.setAttribute('t', new THREE.BufferAttribute(tt, 1));
+    R.trackMat = new THREE.ShaderMaterial({ transparent: true, depthWrite: false, uniforms: { uT: { value: 0 }, uScale: R.sightMat.uniforms.uScale },
+      vertexShader: `attribute float t; attribute vec3 color; uniform float uT, uScale; varying vec3 vC; varying float vA, vF;
+        void main(){ float age = uT - t; vC = color; vA = age < 0. ? 0. : 1.; vF = age < 0. ? 0. : exp(-age * 4.);
+          vec4 mv = modelViewMatrix * vec4(position, 1.); gl_PointSize = age < 0. ? 0. : max(3., (.16 + .35 * vF) * uScale / -mv.z); gl_Position = projectionMatrix * mv; }`,
+      fragmentShader: `varying vec3 vC; varying float vA, vF; void main(){ float d = length(gl_PointCoord - .5); if (d > .5) discard;
+        vec3 c = mix(vC, vec3(1.), .25 * vF + .3 * smoothstep(.32, .5, d)); gl_FragColor = vec4(c, vA * (.85 * smoothstep(.5, .4, d))); }` });
+    const pts = new THREE.Points(g, R.trackMat); pts.frustumCulled = false; runGroup.add(pts); }
   // cones: two instanced meshes per colour (ghost after the first sighting, solid once confirmed)
   { const C = R.cones; R.coneSets = [0, 1, 2].map(c => { const idx = []; C.c.forEach((cc, i) => cc === c && idx.push(i));
       const solid = new THREE.InstancedMesh(coneGeo, coneMat(c, false), Math.max(idx.length, 1)), ghost = new THREE.InstancedMesh(coneGeo, coneMat(c, true), Math.max(idx.length, 1));
@@ -214,7 +226,8 @@ async function loadRun(name) {
   // camera presets for this run
   let x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9; for (let i = 0; i < P.x.length; i += 5) { x0 = Math.min(x0, P.x[i]); x1 = Math.max(x1, P.x[i]); z0 = Math.min(z0, P.z[i]); z1 = Math.max(z1, P.z[i]); }
   R.center = new THREE.Vector3((x0 + x1) / 2, 0, (z0 + z1) / 2); R.size = Math.max(x1 - x0, z1 - z0);
-  vid.src = R.video; vid.load(); $('minHits').textContent = R.min_hits || 20;
+  vid.src = R.video; vid.load();
+  carModel.position.z = R.camera.dx - GOPRO_Z; window.__shadow.position.z = R.camera.dx - GOPRO_Z + carCZ; halo.position.z = R.camera.dx - GOPRO_Z + carCZ;
   setMode(mode); resizeOverlay();
   $('boot').style.opacity = 0; setTimeout(() => $('boot').style.display = 'none', 600);
   for (const b of $('runs').children) b.classList.toggle('on', b.dataset.run === name);
@@ -227,12 +240,12 @@ function update(dt) {
   if (playing) { T += dt * rate; if (T >= R.t1) { T = R.t1; playing = false; $('play').textContent = '▶'; } }
   const p = pose(T);
   car.position.set(p.x, 0, p.z); car.rotation.y = Math.PI - p.yaw; body.rotation.x = -p.pitch;   // yaw is cw from north; model +z is the nose
-  R.sightMat.uniforms.uT.value = T; R.beaconMat.uniforms.uT.value = T;
+  R.sightMat.uniforms.uT.value = T; R.beaconMat.uniforms.uT.value = T; R.trackMat.uniforms.uT.value = T;
   { const d = camera.position.distanceTo(car.position); halo.scale.setScalar(Math.max(2.5, d * .05)); halo.material.opacity = THREE.MathUtils.smoothstep(d, 15, 60); }
   // trail
   { const P = R.path, i1 = lowerBound(P.t, T), pos = R.trail.geometry.attributes.position, col = R.trail.geometry.attributes.color; let n = 0;
-    const put = (x, z, px, pz, a) => { const dx = x - px, dz = z - pz, l = Math.hypot(dx, dz); if (l < .03) return; const w = .025 + .06 * a, nx = -dz / l * w, nz = dx / l * w;
-      pos.setXYZ(2 * n, x + nx, .04, z + nz); pos.setXYZ(2 * n + 1, x - nx, .04, z - nz); col.setXYZW(2 * n, 1, .05 + .12 * a, .08, a); col.setXYZW(2 * n + 1, 1, .05 + .12 * a, .08, a); n++; };
+    const put = (x, z, px, pz, a) => { const dx = x - px, dz = z - pz, l = Math.hypot(dx, dz); if (l < .03) return; const w = .012 + .035 * a, nx = -dz / l * w, nz = dx / l * w;
+      pos.setXYZ(2 * n, x + nx, .04, z + nz); pos.setXYZ(2 * n + 1, x - nx, .04, z - nz); col.setXYZW(2 * n, 1, .04 + .1 * a, .06, .75 * a); col.setXYZW(2 * n + 1, 1, .04 + .1 * a, .06, .75 * a); n++; };
     for (let i = Math.max(1, i1 - TRAIL + 1); i < i1 && n < TRAIL - 1; i++) { if (P.t[i] - P.t[i - 1] > 1) { n = 0; continue; } put(P.x[i], P.z[i], P.x[i - 1], P.z[i - 1], Math.max(0, 1 - (T - P.t[i]) / 16)); }
     if (n) put(p.x, p.z, pos.getX(2 * n - 2) * .5 + pos.getX(2 * n - 1) * .5, pos.getZ(2 * n - 2) * .5 + pos.getZ(2 * n - 1) * .5, 1);
     R.trail.geometry.setDrawRange(0, Math.max(0, (n - 1) * 6)); pos.needsUpdate = col.needsUpdate = true; }
@@ -256,7 +269,7 @@ function update(dt) {
     rp.setXYZ(2 * n, camPos.x, camPos.y, camPos.z); rp.setXYZ(2 * n + 1, S.x[j], .17, S.z[j]); rc.setXYZ(2 * n, c.r * .1, c.g * .1, c.b * .1); rc.setXYZ(2 * n + 1, c.r * 1.5, c.g * 1.5, c.b * 1.5); }
   R.rays.geometry.setDrawRange(0, 2 * n); rp.needsUpdate = rc.needsUpdate = true;
   // hud
-  $('sSpeed').innerHTML = Math.round(p.v * 3.6) + '<small>km/h</small>'; $('sView').textContent = n; $('sSight').textContent = lowerBound(S.t, T).toLocaleString(); $('sCones').textContent = mapped;
+  $('sSpeed').innerHTML = Math.round(p.v * 3.6) + '<small>km/h</small>'; $('sView').textContent = n; $('sSight').textContent = lowerBound(R.tracks.t, T).toLocaleString(); $('sCones').textContent = mapped;
   const span = R.t1 - R.t0, f = (100 * (T - R.t0) / span).toFixed(2) + '%'; $('fill').style.width = f; $('knob').style.left = f;
   const mmss = s => String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(Math.floor(s % 60)).padStart(2, '0'); $('clock').textContent = mmss(T - R.t0) + ' / ' + mmss(span);
   syncVideo(); drawBoxes(); moveCamera(p, dt);
@@ -286,7 +299,7 @@ function moveCamera(p, dt) {
   if (mode === 'orbit') { v3.set(p.x, .5, p.z).sub(controls.target); controls.target.add(v3); camera.position.add(v3); controls.update(); return; }
   if (mode === 'overview') { controls.update(); return; }
   if (mode === 'chase') { want.copy(fwd).multiplyScalar(-6.5).add(v3.set(p.x, 2.5, p.z)); look.copy(fwd).multiplyScalar(5).add(v3.set(p.x, .5, p.z)); }
-  if (mode === 'onboard') { fwd.set(Math.sin(p.yaw), 0, -Math.cos(p.yaw)); want.set(0, R.camera.h + .45, R.camera.dx - .7).applyAxisAngle(THREE.Object3D.DEFAULT_UP, car.rotation.y).add(car.position); look.copy(fwd).multiplyScalar(10).add(want); look.y -= 10 * Math.tan(R.camera.pitch + p.pitch); }
+  if (mode === 'onboard') { fwd.set(Math.sin(p.yaw), 0, -Math.cos(p.yaw)); want.set(0, R.camera.h, R.camera.dx).applyAxisAngle(THREE.Object3D.DEFAULT_UP, car.rotation.y).add(car.position); look.copy(fwd).multiplyScalar(10).add(want); look.y -= 10 * Math.tan(R.camera.pitch + p.pitch); }
   if (mode === 'top') { want.set(p.x, 36, p.z + .01); look.set(p.x, 0, p.z); }
   camInit = true; camera.position.copy(want); camera.lookAt(look);
 }
@@ -301,7 +314,7 @@ function setMode(m) {
 // ---------- ui ----------
 const MODES = [['chase', 'Chase'], ['onboard', 'Onboard'], ['orbit', 'Orbit'], ['top', 'Top'], ['overview', 'Overview']];
 MODES.forEach(([m, label], i) => { const b = document.createElement('button'); b.className = 'pill'; b.textContent = `${i + 1} ${label}`; b.dataset.mode = m; b.onclick = () => setMode(m); $('cams').appendChild(b); });
-[1, 2, 4, 8, 16].forEach(s => { const b = document.createElement('button'); b.className = 'pill' + (s === rate ? ' on' : ''); b.textContent = s + '×'; b.onclick = () => { rate = s; for (const x of $('speeds').children) x.classList.toggle('on', x === b); }; $('speeds').appendChild(b); });
+[[.25, '¼×'], [.5, '½×'], [1, '1×'], [2, '2×'], [4, '4×']].forEach(([s, label]) => { const b = document.createElement('button'); b.className = 'pill' + (s === rate ? ' on' : ''); b.textContent = label; b.onclick = () => { rate = s; for (const x of $('speeds').children) x.classList.toggle('on', x === b); }; $('speeds').appendChild(b); });
 const togglePlay = () => { if (T >= R.t1) T = R.t0; playing = !playing; $('play').textContent = playing ? '❚❚' : '▶'; };
 $('play').onclick = togglePlay;
 const seekTo = e => { const r = $('bar').getBoundingClientRect(); T = R.t0 + Math.min(Math.max((e.clientX - r.left) / r.width, 0), 1) * (R.t1 - R.t0); camInit = false; for (const s of R.coneSets) s.state.fill(-1); };
@@ -315,7 +328,7 @@ const runs = await fetch('data/runs.json').then(r => r.json()).catch(() => ['may
 for (const name of runs) { const b = document.createElement('button'); b.className = 'pill'; b.textContent = NAMES[name] || name; b.dataset.run = name; b.onclick = () => loadRun(name); $('runs').appendChild(b); }
 await loadRun(runs.includes('may12') ? 'may12' : runs[0]);
 T = R.t0 + 30; togglePlay();
-window.__viz = { renderer, frame: dt => { update(dt); renderer.render(scene, camera); } };   // for profiling from the console
+window.__viz = { renderer, camera, car, body, get model() { return carModel; }, get R() { return R; }, setMode, seek: t => { T = R.t0 + t; playing = false; $('play').textContent = '▶'; }, frame: dt => { update(dt); renderer.render(scene, camera); } };   // for profiling from the console
 let last = performance.now();
 renderer.setAnimationLoop(() => { const now = performance.now(), dt = Math.min((now - last) / 1000, .1); last = now; update(dt); renderer.render(scene, camera); });
 </script>
