@@ -172,9 +172,9 @@ def to_world(g, t0, log, dyaw=None):
     return np.c_[E + g[:, 1] * np.sin(th) - g[:, 2] * np.cos(th), N + g[:, 1] * np.cos(th) + g[:, 2] * np.sin(th), g[:, 3]]
 
 
-def cluster(w, r=1.0, min_hits=15):
+def cluster(w, r=1.0, min_hits=10):
     """Greedy colour-aware clustering of world detections -> cones [east, north, colour, hits]; a cone needs min_hits sightings.
-    More sightings = better placed (15 -> ~40 cones, median 0.5 m off the rules' rings). ponytail: O(n^2), fine for ~10k points."""
+    More sightings = better placed (with 6 m range, 10 -> ~50 cones per skidpad, median ~0.5 m off the rules' rings). ponytail: O(n^2), fine for ~10k points."""
     left, cones = np.ones(len(w), bool), []
     while left.any():
         i = np.flatnonzero(left)[0]
@@ -293,9 +293,10 @@ def ring_error(pts, rings):
     return np.min([np.abs(np.hypot(*(pts[:, :2] - c).T) - R) for c, _ in rings for R in (7.625, 10.625)], 0)
 
 
-def build_map(model, log, coarse=-82.3, head='cockpit+map', clips=CLIPS, steer=STEER):
+def build_map(model, log, coarse=-82.3, head='cockpit+map', clips=CLIPS, steer=STEER, max_range=6):
     """All four clips -> (per-detection world points [east, north, colour], clustered cones, per-clip info).
-    head: 'none' | 'cockpit' | 'cockpit+map' (how each frame's head yaw is set)."""
+    head: 'none' | 'cockpit' | 'cockpit+map' (how each frame's head yaw is set). max_range: distance error grows with
+    distance squared, so only sightings within 6 m are kept (a cone is seen up close on every pass anyway)."""
     pts, info = [], {}
     for clip in clips:
         det_f = f'data/rev11/{clip}_det.npy'
@@ -303,7 +304,7 @@ def build_map(model, log, coarse=-82.3, head='cockpit+map', clips=CLIPS, steer=S
         else: det, cam = detect_clip(model, clip); np.save(det_f, det)
         off, coh = steer_offset(clip, coarse[clip] if isinstance(coarse, dict) else coarse, steer=steer)
         t0 = created(f'data/rev11/{clip}.MOV') + off
-        g = ground(det, cam)
+        g = ground(det, cam, max_range)
         dyaw = None
         if head != 'none':
             cy = cockpit_yaw(clip); dyaw = np.interp(g[:, 0], np.arange(len(cy)) / 30, cy)
@@ -314,3 +315,31 @@ def build_map(model, log, coarse=-82.3, head='cockpit+map', clips=CLIPS, steer=S
         info[clip] = dict(offset=off, coherence=coh, t0=t0, t1=t0 + det[:, 0].max(), frames=len(np.unique(det[:, 0])), ground=len(g))
     pts = np.vstack(pts)
     return pts, cluster(pts), info
+
+
+def plot_map(log, info, cones, rings, pts=None, title=''):
+    """Top-down + 3d view on one true-scale ground plane: driven path, the rules' rings (grey), mapped cones as 3d cones."""
+    import matplotlib.pyplot as plt
+    t = np.concatenate([np.arange(log['t'].searchsorted(i['t0']), log['t'].searchsorted(i['t1'])) for i in info.values()])
+    e, n = log['e'][t], log['n'][t]
+    col = np.array(['tab:blue', 'gold', 'darkorange'])[cones[:, 2].astype(int)]
+    a = np.linspace(0, 2 * np.pi, 120)
+    fig = plt.figure(figsize=(16, 8)); fig.suptitle(title)
+    ax = fig.add_subplot(1, 2, 1)
+    if pts is not None: ax.scatter(pts[:, 0], pts[:, 1], s=1, c='0.8', label='single sightings')
+    for c, _ in rings:
+        for r in (7.625, 10.625): ax.plot(c[0] + r * np.cos(a), c[1] + r * np.sin(a), '--', c='grey', lw=.8)
+    ax.plot(e, n, 'k-', lw=.5, label='car path (gps)')
+    ax.scatter(cones[:, 0], cones[:, 1], c=col, marker='^', s=70, edgecolors='k', zorder=3, label='mapped cones')
+    ax.set_aspect('equal'); ax.set_xlabel('east (m)'); ax.set_ylabel('north (m)'); ax.legend(loc='upper right')
+    ax3 = fig.add_subplot(1, 2, 2, projection='3d')
+    ax3.plot(e, n, 0, 'k-', lw=.5)
+    for c, _ in rings:
+        for r in (7.625, 10.625): ax3.plot(c[0] + r * np.cos(a), c[1] + r * np.sin(a), 0, '--', c='grey', lw=.8)
+    k = np.linspace(0, 2 * np.pi, 12); h, rb = 0.325 * 3, 0.114 * 3          # cones drawn 3x real size so they are visible
+    for (x, y, ci, _), cc in zip(cones, col):
+        ax3.plot_trisurf(np.r_[x + rb * np.cos(k), x], np.r_[y + rb * np.sin(k), y], np.r_[np.zeros(12), h], color=cc, linewidth=0)
+    span = max(np.ptp(e), np.ptp(n))
+    ax3.set_xlim(e.mean() - span / 2, e.mean() + span / 2); ax3.set_ylim(n.mean() - span / 2, n.mean() + span / 2); ax3.set_zlim(0, span / 6)
+    ax3.set_box_aspect((1, 1, 1 / 6)); ax3.view_init(40, -70); ax3.set_xlabel('east (m)'); ax3.set_ylabel('north (m)')
+    return fig
