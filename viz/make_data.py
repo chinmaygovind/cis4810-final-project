@@ -41,6 +41,7 @@ def make(run, model):
     for a, b, o in spans: m |= (log['t'] >= a + o) & (log['t'] < b + o)
     e0, n0 = np.median(log['e'][m]), np.median(log['n'][m])
     X = lambda e: e - e0; Z = lambda n: -(n - n0)
+    dv = det[np.abs(det[:, 0] * 10 - np.round(det[:, 0] * 10)) < 1e-3]          # the overlay draws one frame's boxes per 0.1 s
     os.makedirs('viz/media', exist_ok=True)
     link = f'viz/media/{stem}.mp4'
     if not os.path.islink(link): os.symlink(os.path.abspath(f'{G.DIR}/{stem}.mp4'), link)
@@ -49,10 +50,10 @@ def make(run, model):
         camera=dict(f=x[0], k1=x[1], h=x[2], pitch=x[3], dx=x[4], W=G.W, H=G.H, crop_top=8),
         path=dict(t=r3(log['t'][m] - T0, 2), x=r3(X(log['e'][m]), 2), z=r3(Z(log['n'][m]), 2), yaw=r3(log['yaw'][m], 4),
                   pitch=r3(log['pitch'][m] - p0, 4), v=r3(log['speed'][m], 2)),
-        dets=dict(t=r3(det[:, 0], 1), u=r3(det[:, 1], 1), v=r3(det[:, 2], 1), h=r3(det[:, 3], 1), c=det[:, 4].astype(int).tolist()),
-        sightings=dict(x=r3(X(w[:, 0]), 2), z=r3(Z(w[:, 1]), 2), c=w[:, 2].astype(int).tolist(), t=r3(w[:, 3] - T0, 2)),
+        dets=dict(t=r3(dv[:, 0], 1), u=r3(dv[:, 1], 1), v=r3(dv[:, 2], 1), h=r3(dv[:, 3], 1), c=dv[:, 4].astype(int).tolist()),   # 10 fps for the video overlay
+        sightings=dict(x=r3(X(w[::3, 0]), 2), z=r3(Z(w[::3, 1]), 2), c=w[::3, 2].astype(int).tolist(), t=r3(w[::3, 3] - T0, 2)),   # every 3rd: only the shimmer and rays use them
         tracks=dict(x=r3(X(tr[:, 0]), 2), z=r3(Z(tr[:, 1]), 2), c=tr[:, 2].astype(int).tolist(), t=r3(tr[:, 4] - T0, 2)),
-        cones=dict(x=r3(X(cones[:, 0]), 2), z=r3(Z(cones[:, 1]), 2), c=cones[:, 2].astype(int).tolist(), passes=cones[:, 3].astype(int).tolist(),
+        cones=dict(x=r3(X(cones[:, 0]), 2), z=r3(Z(cones[:, 1]), 2), c=cones[:, 2].astype(int).tolist(), passes=cones[:, 3].astype(int).tolist(), share=r3(cones[:, 6], 2),
                    first=r3(np.array(first) - T0, 2), conf=r3(np.array(conf) - T0, 2)),
     )
     os.makedirs('viz/data', exist_ok=True)

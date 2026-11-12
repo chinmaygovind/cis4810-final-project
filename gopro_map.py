@@ -166,7 +166,7 @@ def build(model, stem, log, spans, max_range=15):
 
 
 def place(det, log, offset, x, p0, max_range=15):
-    """Detections -> world [east, north, colour, t_log] with a self-calibrated camera x = (focal px, k1 radial distortion,
+    """Detections -> world [east, north, colour, t_log, range, score] with a self-calibrated camera x = (focal px, k1 radial distortion,
     height m, pitch rad, camera metres ahead of the gps point). Car pitch from the imu tilts the camera per frame."""
     f, k1, h, pitch, dx = x
     t = offset(det[:, 0])
@@ -178,46 +178,57 @@ def place(det, log, offset, x, p0, max_range=15):
         lam = np.where(rz < 0, -h / rz, np.nan)
     fw, lf = rx * lam, ry * lam
     ok = np.isfinite(fw) & (fw > 0) & (np.hypot(fw, lf) < max_range) & (np.interp(t, log['t'], log['speed']) > 2)
-    t, fw, lf, c = t[ok], fw[ok], lf[ok], det[ok, 4]
+    t, fw, lf, c, sc = t[ok], fw[ok], lf[ok], det[ok, 4], det[ok, 5]
     th, E, N = np.interp(t, log['t'], log['yaw']), np.interp(t, log['t'], log['e']), np.interp(t, log['t'], log['n'])
     E, N = E + dx * np.sin(th), N + dx * np.cos(th)
-    return np.c_[E + fw * np.sin(th) - lf * np.cos(th), N + fw * np.cos(th) + lf * np.sin(th), c, t, np.hypot(fw, lf)]
+    return np.c_[E + fw * np.sin(th) - lf * np.cos(th), N + fw * np.cos(th) + lf * np.sin(th), c, t, np.hypot(fw, lf), sc]
 
 
 def tracks(w, gate=1.5, idle=0.6):
-    """Follow each cone through one pass: a sighting joins the open track of its colour whose estimate is within `gate` m and
-    that was updated in the last `idle` s, else it starts a new track. Each track's position is the 1/range^2-weighted mean of
-    its sightings (distance error grows with range^2, so the close-up views dominate).
-    w rows [east, north, colour, t, range] -> track rows [east, north, colour, t_first, t_last, n, min_range, weight]."""
-    w = w[np.argsort(w[:, 3])]; out, open_ = [], []          # open track: [sum_wx, sum_wy, sum_w, colour, t_first, t_last, n, min_range]
-    for e, n, c, t, r in w:
+    """Follow each cone through one pass, whatever colour the detector calls it frame to frame: a sighting joins the open track
+    whose estimate is within `gate` m and that was updated in the last `idle` s, else starts a new track. Position = the
+    1/range^2-weighted mean of its sightings (close-up views dominate); colour = a vote weighted by score / range^2.
+    w rows [east, north, colour, t, range, score] ->
+    track rows [east, north, colour, t_first, t_last, n, min_range, weight, vote_blue, vote_yellow, vote_orange]."""
+    w = w[np.argsort(w[:, 3])]; out, open_ = [], []        # open track: [sx, sy, sw, t_first, t_last, n, min_r, v0, v1, v2]
+    for row in w:
+        e, n, c, t, r = row[:5]; sc = row[5] if len(row) > 5 else 1.0
         wt = 1 / max(r, 1.0) ** 2
-        open_ = [k for k in open_ if t - k[5] <= idle or out.append(k)]
+        open_ = [k for k in open_ if t - k[4] <= idle or out.append(k)]
         best, bd = None, gate
         for k in open_:
-            if k[3] != c: continue
             d = np.hypot(k[0] / k[2] - e, k[1] / k[2] - n)
             if d < bd: best, bd = k, d
-        if best is None: open_.append([wt * e, wt * n, wt, c, t, t, 1, r])
-        else: best[0] += wt * e; best[1] += wt * n; best[2] += wt; best[5] = t; best[6] += 1; best[7] = min(best[7], r)
+        if best is None: best = [0., 0., 0., t, t, 0, r, 0., 0., 0.]; open_.append(best)
+        best[0] += wt * e; best[1] += wt * n; best[2] += wt; best[4] = t; best[5] += 1; best[6] = min(best[6], r); best[7 + int(c)] += wt * sc
     out += open_
-    return np.array([[k[0] / k[2], k[1] / k[2], k[3], k[4], k[5], k[6], k[7], k[2]] for k in out]).reshape(-1, 8)
+    return np.array([[k[0] / k[2], k[1] / k[2], int(np.argmax(k[7:10])), k[3], k[4], k[5], k[6], k[2], *k[7:10]] for k in out]).reshape(-1, 11)
 
 
-def cones_from_tracks(tr, r=1.0, min_passes=2, min_frames=3):
-    """Merge per-pass tracks into cones: greedy, colour-aware, weighted by each track's total weight. A cone is confirmed
-    once it was seen on >= min_passes separate passes (tracks of >= min_frames sightings).
-    -> rows [east, north, colour, passes, t_confirmed, t_first_seen]."""
+def cones_from_tracks(tr, r=1.0, min_passes=2, min_frames=3, dedupe=1.0):
+    """Merge per-pass tracks into cones by position only (a colour flip must not split one cone in two), weighted by each
+    track's weight; the colour is the summed vote of all its passes. A cone is confirmed once seen on >= min_passes passes
+    (tracks of >= min_frames sightings); finally any two cones closer than `dedupe` m become one (FSAE cones never are).
+    -> rows [east, north, colour, passes, t_confirmed, t_first_seen, colour_share]."""
     tr = tr[tr[:, 5] >= min_frames]; left = np.ones(len(tr), bool); out = []
     for i in np.argsort(-tr[:, 7]):                           # strongest tracks seed the cones
         if not left[i]: continue
-        m = left & (tr[:, 2] == tr[i, 2]) & (np.hypot(tr[:, 0] - tr[i, 0], tr[:, 1] - tr[i, 1]) < r)
-        wt = tr[m, 7]; e, n = (tr[m, 0] * wt).sum() / wt.sum(), (tr[m, 1] * wt).sum() / wt.sum()
-        m = left & (tr[:, 2] == tr[i, 2]) & (np.hypot(tr[:, 0] - e, tr[:, 1] - n) < r)
-        wt = tr[m, 7]; e, n = (tr[m, 0] * wt).sum() / wt.sum(), (tr[m, 1] * wt).sum() / wt.sum()
+        for _ in range(2):                                    # gather, re-centre, gather again
+            ce, cn = (tr[i, 0], tr[i, 1]) if _ == 0 else (e, n)
+            m = left & (np.hypot(tr[:, 0] - ce, tr[:, 1] - cn) < r)
+            wt = tr[m, 7]; e, n = (tr[m, 0] * wt).sum() / wt.sum(), (tr[m, 1] * wt).sum() / wt.sum()
         left &= ~m
-        if m.sum() >= min_passes: out.append((e, n, tr[i, 2], m.sum(), np.sort(tr[m, 4])[min_passes - 1], tr[m, 3].min()))
-    return np.array(out).reshape(-1, 6)
+        if m.sum() < min_passes: continue
+        votes = tr[m, 8:11].sum(0)
+        out.append([e, n, int(np.argmax(votes)), m.sum(), np.sort(tr[m, 4])[min_passes - 1], tr[m, 3].min(), votes.max() / votes.sum(), wt.sum(), *votes])
+    out = np.array(out).reshape(-1, 11); keep = np.ones(len(out), bool)
+    for i in np.argsort(-out[:, 7]):                          # dedupe: the stronger cone absorbs a weaker one within `dedupe` m
+        if not keep[i]: continue
+        near = keep & (np.hypot(out[:, 0] - out[i, 0], out[:, 1] - out[i, 1]) < dedupe); near[i] = False
+        if near.any():
+            out[i, 8:11] += out[near, 8:11].sum(0); out[i, 3] += out[near, 3].sum(); out[i, 4] = min(out[i, 4], out[near, 4].min()); out[i, 5] = min(out[i, 5], out[near, 5].min())
+            out[i, 2] = int(np.argmax(out[i, 8:11])); out[i, 6] = out[i, 8:11].max() / out[i, 8:11].sum(); keep &= ~near
+    return out[keep][:, :7]
 
 
 def self_calibrate(det, log, offset, x0, p0, fit_mask):
