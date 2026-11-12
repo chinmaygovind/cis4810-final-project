@@ -1,0 +1,86 @@
+<!doctype html><meta charset="utf-8"><title>bake REV11</title>
+<pre id="log">loading…</pre>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+<script type="module">
+// Rebuilds the car the way car-explorer's index.html does (models + graft, hide list, CAD fixes, real-life materials,
+// livery decals), then exports it as ONE glb (geometry de-quantised, decals baked as meshes) and POSTs it to /save.
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+import { DecalGeometry } from 'three/addons/geometries/DecalGeometry.js';
+const log = s => (document.getElementById('log').textContent += '\n' + s);
+const J = f => fetch(f, { cache: 'no-store' }).then(r => r.json());
+const [cfg, ann, dcfg, overrides] = await Promise.all([J('scene.json'), J('annotations.json'), J('decals.json'), J('material-overrides.json').then(o => Array.isArray(o) ? o : o.rules || [])]);
+const loader = new GLTFLoader(); loader.setMeshoptDecoder(MeshoptDecoder);
+const root = new THREE.Group(); root.name = 'REV11';
+for (const m of cfg.models) {
+  const g = (await loader.loadAsync(m.file)).scene; log('loaded ' + m.file);
+  g.name = m.name || g.name; g.traverse(o => { if (o.userData.name) o.name = o.userData.name; });
+  if (m.graft) { const re = new RegExp(m.replace || '$^', 'i'), drop = []; root.traverse(o => { if (re.test(o.name)) drop.push(o); });
+    for (const o of drop) if (!drop.some(d => d !== o && d.getObjectById(o.id))) o.removeFromParent();
+    let target = null; root.traverse(o => { if (!target && o.name === m.graft) target = o; });
+    const kids = [...(g.getObjectByName(m.graft) || g).children]; if (target) { for (const k of kids) target.add(k); continue; } }
+  root.add(g);
+}
+root.traverse(o => { if (o.userData.name) o.name = o.userData.name; });
+{ const hre = new RegExp(ann.hide || '$^', 'i'), drop = [];
+  root.traverse(o => { const p = []; for (let n = o; n && n !== root; n = n.parent) p.unshift(n.name); if (hre.test(p.join(' / '))) drop.push(o); });
+  for (const o of drop) if (!drop.some(d => d !== o && d.getObjectById(o.id))) o.removeFromParent(); }
+{ const byChild = (name, tag) => { let hit = null; root.traverse(o => { if (!hit && o.name === name && o.children.some(c => c.name.includes(tag))) hit = o; }); return hit; };
+  const V = a => new THREE.Vector3().fromArray(a);
+  for (const fx of cfg.fixes || []) { root.updateMatrixWorld(true);
+    if (fx.attach) { let n = null; root.traverse(o => { if (!n && o.name.includes(fx.attach)) n = o; }); const to = byChild(fx.to, fx.has); if (n && to) to.attach(n); }
+    if (fx.aim) { const n = byChild(fx.aim, fx.has); if (!n) continue; const p = V(fx.pivot), q = new THREE.Quaternion().setFromUnitVectors(V(fx.from).sub(p).normalize(), V(fx.to).sub(p).normalize());
+      const M = new THREE.Matrix4().makeTranslation(p.x, p.y, p.z).multiply(new THREE.Matrix4().makeRotationFromQuaternion(q)).multiply(new THREE.Matrix4().makeTranslation(-p.x, -p.y, -p.z));
+      M.multiply(n.matrixWorld).premultiply(n.parent.matrixWorld.clone().invert()).decompose(n.position, n.quaternion, n.scale); }
+    if (fx.mirror) { const src = byChild(fx.mirror, fx.src), dst = byChild(fx.dstIn || fx.mirror, fx.dst); if (!src || !dst) continue;
+      const X = new THREE.Matrix4().makeScale(-1, 1, 1), inv = dst.parent.matrixWorld.clone().invert(), copy = new THREE.Group(); copy.name = fx.as;
+      src.traverse(m => { if (!m.isMesh || (fx.only && !m.name.includes(fx.only))) return; const g = deq(m.geometry.clone()), ix = g.index;
+        g.applyMatrix4(inv.clone().multiply(X).multiply(m.matrixWorld));
+        for (let i = 0; i < ix.count; i += 3) { const t = ix.getX(i + 1); ix.setX(i + 1, ix.getX(i + 2)); ix.setX(i + 2, t); }
+        const c = new THREE.Mesh(g, m.material); c.name = m.name; copy.add(c); });
+      dst.parent.add(copy); if (!fx.keep) dst.removeFromParent(); } } }
+function deq(g) { // meshopt-quantised attributes -> float32 so the exporter writes plain glTF
+  for (const k of Object.keys(g.attributes)) { const a = g.attributes[k]; if (!a.normalized && !(a.array instanceof Float32Array) && k !== 'color') {
+      const f = new Float32Array(a.count * a.itemSize); for (let i = 0; i < a.count; i++) for (let j = 0; j < a.itemSize; j++) f[i * a.itemSize + j] = a.getComponent(i, j); g.setAttribute(k, new THREE.BufferAttribute(f, a.itemSize)); continue; }
+    if (!a.normalized) continue; const f = new Float32Array(a.count * a.itemSize);
+    for (let i = 0; i < a.count; i++) for (let j = 0; j < a.itemSize; j++) f[i * a.itemSize + j] = a.getComponent(i, j); g.setAttribute(k, new THREE.BufferAttribute(f, a.itemSize)); }
+  g.deleteAttribute('tangent'); return g; }
+const meshes = []; root.traverse(o => { if (o.isMesh) meshes.push(o); });
+for (const m of meshes) { m.geometry = deq(m.geometry); const mt = m.material; if (mt.transmission > 0) { mt.transmission = 0; mt.transparent = true; mt.opacity = Math.min(mt.opacity, 0.4); } }
+log(meshes.length + ' meshes');
+{ const rules = overrides.map(r => ({ ...r, re: new RegExp(r.match, 'i') })), cache = new Map();
+  for (const m of meshes) { const path = []; for (let n = m; n && n !== root; n = n.parent) path.unshift(n.name); const key = path.join(' / ') + ' | ' + m.material.name;
+    let idx = -1; rules.forEach((r, i) => { if (r.re.test(key)) idx = i; }); if (idx < 0) continue;
+    const r = rules[idx], ck = m.material.uuid + '#' + idx; let mat = cache.get(ck);
+    if (!mat) { mat = m.material.clone(); if (r.color) mat.color.set(r.color); if (r.metalness != null) mat.metalness = r.metalness; if (r.roughness != null) mat.roughness = r.roughness;
+      if (r.opacity != null) { mat.transparent = r.opacity < 1; mat.opacity = r.opacity; } if (r.texture === false) mat.map = mat.normalMap = mat.roughnessMap = mat.metalnessMap = null; cache.set(ck, mat); }
+    m.material = mat; } }
+root.updateMatrixWorld(true);
+const decals = new THREE.Group(); decals.name = 'livery';
+{ const texs = new Map(), list = [];
+  for (const d of dcfg.decals || []) { list.push(d); if (d.mirror) list.push({ ...d, pos: [-d.pos[0], d.pos[1], d.pos[2]], normal: [-d.normal[0], d.normal[1], d.normal[2]], flipX: d.mirrorFlip ? !d.flipX : d.flipX, mirror: false, roll: d.roll ? -d.roll : 0 }); }
+  const helper = new THREE.Object3D(), _p = new THREE.Vector3(), _n = new THREE.Vector3();
+  for (const d of list) {
+    const re = new RegExp(d.target, 'i'); const targets = meshes.filter(m => { for (let n = m; n && n !== root; n = n.parent) if (re.test(n.name)) return true; return false; });
+    if (!targets.length) continue;
+    _p.fromArray(d.pos); _n.fromArray(d.normal); helper.position.copy(_p); helper.up.fromArray(d.up || [0, 1, 0]); helper.lookAt(_p.clone().add(_n)); helper.rotateZ((d.roll || 0) * Math.PI / 180); helper.updateMatrixWorld();
+    let mat;
+    if (d.tex) { const k = d.tex + (d.flipX ? '|f' : ''); let tex = texs.get(k);
+      if (!tex) { tex = await new THREE.TextureLoader().loadAsync(d.tex); tex.colorSpace = THREE.SRGBColorSpace; if (d.flipX) { tex.wrapS = THREE.RepeatWrapping; tex.repeat.x = -1; } texs.set(k, tex); }
+      mat = new THREE.MeshStandardMaterial({ map: tex, transparent: true, opacity: d.opacity ?? 1, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, roughness: d.roughness ?? 0.45, metalness: 0.05, side: THREE.DoubleSide, name: 'decal ' + d.tex }); }
+    else mat = new THREE.MeshStandardMaterial({ color: d.color || '#c41e1e', transparent: (d.opacity ?? 1) < 1, opacity: d.opacity ?? 1, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, roughness: d.roughness ?? 0.45, metalness: 0.05, side: THREE.DoubleSide, name: 'decal paint' });
+    const size = new THREE.Vector3().fromArray(d.size);
+    for (const t of targets) { const g = new DecalGeometry(t, _p, helper.rotation, size); if (!g.attributes.position || !g.attributes.position.count) continue; const dm = new THREE.Mesh(g, mat); dm.name = 'decal'; decals.add(dm); }
+  } }
+log(decals.children.length + ' decal meshes');
+const out = new THREE.Group(); out.add(root, decals);
+const bb = new THREE.Box3().setFromObject(root); log('bbox min ' + bb.min.toArray().map(v => v.toFixed(3)) + ' max ' + bb.max.toArray().map(v => v.toFixed(3)));
+const fw = []; root.traverse(o => { if (/front wing|nosecone|nose cone/i.test(o.name)) fw.push(o); });
+if (fw.length) { const b = new THREE.Box3().setFromObject(fw[0]); log('front part "' + fw[0].name + '" centre ' + b.getCenter(new THREE.Vector3()).toArray().map(v => v.toFixed(3))); }
+const glb = await new GLTFExporter().parseAsync(out, { binary: true, maxTextureSize: 2048 });
+log('exported ' + (glb.byteLength / 1e6).toFixed(1) + ' MB, saving…');
+log(await fetch('/save?name=rev11_baked.glb', { method: 'POST', body: glb }).then(r => r.text()));
+document.title = 'done';
+</script>

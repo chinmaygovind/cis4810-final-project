@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>REV11 Cone Mapping</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+<style>
+  :root { --bg:#07090d; --panel:rgba(13,17,25,.66); --line:rgba(255,255,255,.09); --text:#e8edf5; --mute:#8b95a7; --red:#e0262b; --blue:#2f7cf6; --yellow:#f5c518; --orange:#ff7a1a; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:14px/1.4 Inter, system-ui, sans-serif; overflow:hidden; }
+  #view { position:fixed; inset:0; }
+  .glass { background:var(--panel); border:1px solid var(--line); backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); border-radius:14px; box-shadow:0 10px 40px rgba(0,0,0,.35); }
+  #brand { position:fixed; top:18px; left:18px; padding:14px 18px; }
+  #brand h1 { margin:0; font-size:15px; letter-spacing:.14em; text-transform:uppercase; font-weight:700; }
+  #brand h1 b { color:var(--red); }
+  #brand p { margin:3px 0 10px; color:var(--mute); font-size:12px; }
+  .pills { display:flex; gap:6px; flex-wrap:wrap; }
+  .pill { border:1px solid var(--line); background:rgba(255,255,255,.04); color:var(--text); padding:6px 11px; border-radius:999px; font:500 12px Inter, sans-serif; cursor:pointer; transition:background .15s, color .15s; }
+  .pill:hover { background:rgba(255,255,255,.1); }
+  .pill.on { background:var(--text); color:#0b0e14; border-color:var(--text); }
+  #stats { position:fixed; top:18px; right:18px; padding:14px 16px; display:grid; grid-template-columns:repeat(4,auto); gap:4px 22px; }
+  .stat .k { color:var(--mute); font-size:11px; text-transform:uppercase; letter-spacing:.08em; }
+  .stat .v { font:500 22px 'JetBrains Mono', monospace; font-variant-numeric:tabular-nums; }
+  .stat .v small { font-size:12px; color:var(--mute); margin-left:3px; }
+  #cams { position:fixed; left:18px; bottom:96px; padding:8px; }
+  #legend { position:fixed; left:18px; bottom:146px; padding:10px 14px; font-size:12px; color:var(--mute); display:flex; gap:14px; align-items:center; }
+  .dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:6px; vertical-align:middle; }
+  #video { position:fixed; right:18px; bottom:96px; width:min(420px, 38vw); padding:8px; }
+  #video .wrap { position:relative; border-radius:9px; overflow:hidden; background:#000; aspect-ratio:16/9; }
+  #video video, #video canvas { position:absolute; inset:0; width:100%; height:100%; }
+  #video .cap { display:flex; justify-content:space-between; color:var(--mute); font-size:11px; padding:6px 4px 0; letter-spacing:.04em; }
+  #video .live { color:#ff5a5f; font-weight:600; }
+  #timeline { position:fixed; left:18px; right:18px; bottom:18px; padding:12px 16px; display:flex; gap:14px; align-items:center; }
+  #play { width:38px; height:38px; border-radius:50%; border:none; background:var(--text); color:#0b0e14; font-size:14px; cursor:pointer; flex:none; }
+  #bar { position:relative; flex:1; height:30px; cursor:pointer; touch-action:none; }
+  #bar .track { position:absolute; left:0; right:0; top:13px; height:4px; border-radius:2px; background:rgba(255,255,255,.08); }
+  #bar .chap { position:absolute; top:13px; height:4px; border-radius:2px; background:rgba(255,255,255,.22); }
+  #bar .fill { position:absolute; left:0; top:13px; height:4px; border-radius:2px; background:linear-gradient(90deg, var(--red), #ff6b4a); will-change:width; }
+  #bar .knob { position:absolute; top:7px; width:16px; height:16px; margin-left:-8px; border-radius:50%; background:#fff; box-shadow:0 0 0 4px rgba(224,38,43,.35); will-change:left; }
+  #bar canvas { position:absolute; left:0; top:0; width:100%; height:12px; }
+  #clock { font:500 13px 'JetBrains Mono', monospace; color:var(--mute); min-width:112px; text-align:right; }
+  #boot { position:fixed; inset:0; display:grid; place-items:center; background:var(--bg); z-index:10; transition:opacity .6s; }
+  #boot .box { width:min(380px, 80vw); text-align:center; }
+  #boot h2 { font-size:13px; letter-spacing:.2em; text-transform:uppercase; margin:0 0 14px; color:var(--mute); font-weight:600; }
+  #boot .pb { height:3px; background:rgba(255,255,255,.08); border-radius:2px; overflow:hidden; }
+  #boot .pb div { height:100%; width:0; background:var(--red); transition:width .2s; }
+  #boot p { color:var(--mute); font-size:12px; margin-top:10px; }
+  #help { position:fixed; left:50%; bottom:96px; transform:translateX(-50%); padding:7px 14px; font-size:11.5px; color:var(--mute); white-space:nowrap; }
+  kbd { font:500 11px 'JetBrains Mono', monospace; background:rgba(255,255,255,.08); border:1px solid var(--line); border-radius:4px; padding:1px 5px; color:var(--text); }
+  @media (max-width: 1100px) { #help { display:none; } }
+  @media (max-width: 900px) { #stats { grid-template-columns:repeat(2,auto); } #legend { display:none; } #video { width:44vw; } }
+</style>
+</head>
+<body>
+<div id="view"></div>
+<div id="boot"><div class="box"><h2>REV11 · Cone Mapping</h2><div class="pb"><div id="pb"></div></div><p id="bootMsg">Loading the car…</p></div></div>
+<div id="brand" class="glass"><h1>REV<b>11</b> · Cone Mapping</h1><p>GoPro + ResNet cone detector + car log, rebuilt in 3D</p><div class="pills" id="runs"></div></div>
+<div id="stats" class="glass">
+  <div class="stat"><div class="k">Speed</div><div class="v" id="sSpeed">0<small>km/h</small></div></div>
+  <div class="stat"><div class="k">In view</div><div class="v" id="sView">0</div></div>
+  <div class="stat"><div class="k">Sightings</div><div class="v" id="sSight">0</div></div>
+  <div class="stat"><div class="k">Cones mapped</div><div class="v" id="sCones">0</div></div>
+</div>
+<div id="legend" class="glass"><span><i class="dot" style="background:var(--blue)"></i>blue</span><span><i class="dot" style="background:var(--yellow)"></i>yellow</span><span><i class="dot" style="background:var(--orange)"></i>orange</span><span>ghost = seen · solid = confirmed (<span id="minHits">20</span> sightings)</span></div>
+<div id="cams" class="glass pills"></div>
+<div id="help" class="glass"><kbd>space</kbd> play · <kbd>1</kbd>–<kbd>5</kbd> camera · <kbd>←</kbd><kbd>→</kbd> 10 s · <kbd>V</kbd> video · drag to look around</div>
+<div id="video" class="glass"><div class="wrap"><video id="vid" muted playsinline preload="auto"></video><canvas id="ov"></canvas></div><div class="cap"><span>GOPRO · LIVE DETECTIONS</span><span id="vidState" class="live">● SYNCED</span></div></div>
+<div id="timeline" class="glass">
+  <button id="play" aria-label="play">▶</button>
+  <div id="bar"><canvas id="marks"></canvas><div class="track"></div><div id="chaps"></div><div class="fill" id="fill"></div><div class="knob" id="knob"></div></div>
+  <div id="speeds" class="pills"></div>
+  <div id="clock">00:00 / 00:00</div>
+</div>
+
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
+
+const $ = id => document.getElementById(id);
+const HEX = [0x2f7cf6, 0xf5c518, 0xff7a1a], STRIPE = [0xffffff, 0x151515, 0xffffff];
+const COLS = HEX.map(h => new THREE.Color(h)), CSS = HEX.map(h => '#' + h.toString(16).padStart(6, '0'));
+const NAMES = { may12: '5/12 endurance', may2: '5/2 endurance', apr9: '4/9 endurance' };
+
+// ---------- renderer + scene (no post-processing, no shadow maps: the glow and shadow are baked into cheap materials) ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5)); renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.25; renderer.outputColorSpace = THREE.SRGBColorSpace;
+$('view').appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture; scene.environmentIntensity = .6;
+scene.background = new THREE.Color(0x1b2231); scene.fog = new THREE.Fog(0x1b2231, 70, 300);
+scene.add(new THREE.HemisphereLight(0xd2e0ff, 0x2a2c33, 1.05));
+const sun = new THREE.DirectionalLight(0xfff1de, 2.4); sun.position.set(30, 50, 20); scene.add(sun);
+
+// asphalt: one small noise texture, tiled
+{ const c = document.createElement('canvas'); c.width = c.height = 256; const x = c.getContext('2d'), im = x.createImageData(256, 256);
+  for (let i = 0; i < im.data.length; i += 4) { const n = 54 + Math.random() * 20 + (Math.random() < .03 ? 26 : 0); im.data[i] = n; im.data[i + 1] = n + 2; im.data[i + 2] = n + 7; im.data[i + 3] = 255; }
+  x.putImageData(im, 0, 0); x.fillStyle = 'rgba(190,205,230,.16)'; x.fillRect(0, 0, 256, 2); x.fillRect(0, 0, 2, 256); /* one tile = 4 m */ const tex = new THREE.CanvasTexture(c); tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(375, 375); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 4;
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(1500, 1500), new THREE.MeshLambertMaterial({ map: tex, color: 0xa8aeb8 }));
+  ground.rotation.x = -Math.PI / 2; scene.add(ground); }
+const radial = (inner, outer, a = 1) => { const c = document.createElement('canvas'); c.width = c.height = 128; const x = c.getContext('2d'), g = x.createRadialGradient(64, 64, 0, 64, 64, 64);
+  g.addColorStop(0, `rgba(${inner},${a})`); g.addColorStop(1, `rgba(${outer},0)`); x.fillStyle = g; x.fillRect(0, 0, 128, 128); return new THREE.CanvasTexture(c); };
+
+// ---------- camera ----------
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, .05, 1200); camera.position.set(0, 60, 80);
+const controls = new OrbitControls(camera, renderer.domElement); controls.enableDamping = true; controls.dampingFactor = .08; controls.maxPolarAngle = Math.PI * .49;
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); if (R) R.sightMat.uniforms.uScale.value = innerHeight * renderer.getPixelRatio() / 2; });
+
+// ---------- the car: REV11 from car-explorer, livery baked in, slimmed to ~130k triangles (tools/lighten.mjs) ----------
+const boot = (p, msg) => { $('pb').style.width = (p * 100).toFixed(0) + '%'; if (msg) $('bootMsg').textContent = msg; };
+const loader = new GLTFLoader(); loader.setMeshoptDecoder(MeshoptDecoder);
+const car = new THREE.Group(), body = new THREE.Group(); car.add(body); scene.add(car); const CAR_AHEAD = .9;
+const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: radial('255,70,70', '255,40,40', 1), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending })); halo.position.set(0, 1, CAR_AHEAD); car.add(halo);
+{ const g = (await loader.loadAsync('assets/rev11_light.glb', e => e.total && boot(.8 * e.loaded / e.total, 'Loading the REV11…'))).scene;
+  g.traverse(o => { if (!o.isMesh) return; if (!o.geometry.attributes.normal) o.geometry = toCreasedNormals(o.geometry, THREE.MathUtils.degToRad(35)); o.material.side = THREE.DoubleSide; });
+  const bb = new THREE.Box3().setFromObject(g), c = bb.getCenter(new THREE.Vector3());
+  // +z = nose. The GoPro sees the whole car from behind, so it sits behind the rear wing; self-calibration puts it 1.1 m behind the
+  // gps point, so the car's centre is drawn 0.9 m ahead of the gps point (camera ~0.55 m behind the rear wing)
+  g.position.set(-c.x, -bb.min.y, -c.z + CAR_AHEAD); body.add(g);
+  const shadow = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 3.9), new THREE.MeshBasicMaterial({ map: radial('0,0,0', '0,0,0', .75), transparent: true, depthWrite: false }));
+  shadow.rotation.x = -Math.PI / 2; shadow.position.set(0, .01, CAR_AHEAD); car.add(shadow); }
+
+// ---------- cone: FSAE small cone with its stripe, shared by every instance ----------
+const coneGeo = (() => { const prof = [[0, 0], [.114, 0], [.114, .025], [.1, .025], [.1, .03], [.025, .325], [0, .325]].map(([r, y]) => new THREE.Vector2(r, y));
+  const g = new THREE.LatheGeometry(prof, 20), base = new THREE.BoxGeometry(.228, .025, .228).translate(0, .0125, 0).toNonIndexed(), gg = g.toNonIndexed();
+  const pos = new Float32Array([...gg.attributes.position.array, ...base.attributes.position.array]), out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(pos, 3)); out.computeVertexNormals();
+  const st = new Float32Array(pos.length / 3); for (let i = 0; i < st.length; i++) { const y = pos[i * 3 + 1]; st[i] = y > .12 && y < .2 ? 1 : 0; }
+  out.setAttribute('stripe', new THREE.BufferAttribute(st, 1)); return out; })();
+const coneMat = (c, ghost) => { const m = new THREE.MeshLambertMaterial({ color: HEX[c], transparent: ghost, opacity: ghost ? .32 : 1, depthWrite: !ghost, emissive: ghost ? HEX[c] : 0x000000, emissiveIntensity: ghost ? .5 : 0 });
+  m.onBeforeCompile = s => { s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nattribute float stripe; varying float vS;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvS = stripe;');
+    s.fragmentShader = s.fragmentShader.replace('#include <common>', '#include <common>\nvarying float vS;').replace('#include <color_fragment>', `#include <color_fragment>\ndiffuseColor.rgb = mix(diffuseColor.rgb, vec3(${new THREE.Color(STRIPE[c]).toArray().map(v => v.toFixed(3))}), vS);`); };
+  return m; };
+
+// ---------- run state ----------
+let R = null, T = 0, playing = false, rate = 4, mode = 'chase', lastFrame = -1;
+const runGroup = new THREE.Group(); scene.add(runGroup);
+const v3 = new THREE.Vector3(), q0 = new THREE.Quaternion(), m4 = new THREE.Matrix4(), s3 = new THREE.Vector3();
+const vid = $('vid'), ov = $('ov'), octx = ov.getContext('2d');
+const lowerBound = (a, x) => { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >> 1; if (a[m] < x) lo = m + 1; else hi = m; } return lo; };
+const pose = t => { const P = R.path, i = Math.min(Math.max(lowerBound(P.t, t), 1), P.t.length - 1), a = P.t[i - 1], b = P.t[i];
+  const u = b > a ? Math.min(Math.max((t - a) / (b - a), 0), 1) : 0, L = k => P[k][i - 1] + (P[k][i] - P[k][i - 1]) * u;
+  return { x: L('x'), z: L('z'), yaw: L('yaw'), pitch: L('pitch'), v: L('v') }; };
+const videoTime = t => { for (const [a, b, o] of R.chapters) if (t - o >= a && t - o < b) return t - o; return null; };
+const TRAIL = 160;   // points (10 Hz -> 16 s)
+
+async function loadRun(name) {
+  playing = false; $('play').textContent = '▶';
+  $('boot').style.display = ''; $('boot').style.opacity = 1; boot(.9, 'Loading ' + (NAMES[name] || name) + '…');
+  R = await fetch(`data/${name}.json`).then(r => r.json());
+  for (const c of [...runGroup.children]) { runGroup.remove(c); c.geometry?.dispose(); c.material?.dispose?.(); }
+  const P = R.path; R.t0 = P.t[0]; R.t1 = P.t[P.t.length - 1]; T = R.t0; lastFrame = -1;
+  // every lap as a faint ribbon on the ground: where laps overlap, the track surface appears
+  { const pos = [], col = []; const W = 1.7;
+    for (let i = 1; i < P.t.length; i++) { if (P.t[i] - P.t[i - 1] > 1) continue; const dx = P.x[i] - P.x[i - 1], dz = P.z[i] - P.z[i - 1], l = Math.hypot(dx, dz); if (l < .05) continue;
+      const nx = -dz / l * W, nz = dx / l * W, a = [P.x[i - 1] + nx, .015, P.z[i - 1] + nz], b = [P.x[i - 1] - nx, .015, P.z[i - 1] - nz], c = [P.x[i] + nx, .015, P.z[i] + nz], d = [P.x[i] - nx, .015, P.z[i] - nz];
+      pos.push(...a, ...b, ...c, ...b, ...d, ...c); }
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    runGroup.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: 0x9fb3d6, transparent: true, opacity: .045, depthWrite: false, blending: THREE.AdditiveBlending })));
+    const lp = []; for (let i = 1; i < P.t.length; i++) if (P.t[i] - P.t[i - 1] < 1) lp.push(P.x[i - 1], .03, P.z[i - 1], P.x[i], .03, P.z[i]);
+    const lg = new THREE.BufferGeometry(); lg.setAttribute('position', new THREE.Float32BufferAttribute(lp, 3));
+    runGroup.add(new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ color: 0xaab8d0, transparent: true, opacity: .12, depthWrite: false }))); }
+  // trail ribbon behind the car (pre-allocated, rewritten in place each frame)
+  { const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(TRAIL * 2 * 3), 3)); g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(TRAIL * 2 * 4), 4));
+    const idx = []; for (let i = 0; i < TRAIL - 1; i++) { const a = 2 * i; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); } g.setIndex(idx);
+    R.trail = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide }));
+    R.trail.frustumCulled = false; runGroup.add(R.trail); }
+  // sightings: one draw call, revealed by time in the shader, glowing while fresh
+  { const S = R.sightings, n = S.x.length, pos = new Float32Array(n * 3), col = new Float32Array(n * 3), tt = new Float32Array(n);
+    for (let i = 0; i < n; i++) { pos[i * 3] = S.x[i]; pos[i * 3 + 1] = .06; pos[i * 3 + 2] = S.z[i]; COLS[S.c[i]].toArray(col, i * 3); tt[i] = S.t[i]; }
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.BufferAttribute(col, 3)); g.setAttribute('t', new THREE.BufferAttribute(tt, 1));
+    R.sightMat = new THREE.ShaderMaterial({ transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, uniforms: { uT: { value: 0 }, uScale: { value: innerHeight * renderer.getPixelRatio() / 2 } },
+      vertexShader: `attribute float t; attribute vec3 color; uniform float uT, uScale; varying vec3 vC; varying float vA;
+        void main(){ float age = uT - t; vA = age < 0. ? 0. : .3 + .9 * exp(-age * 1.4); vC = color;
+          vec4 mv = modelViewMatrix * vec4(position, 1.); gl_PointSize = age < 0. ? 0. : max(2., (.2 + .6 * exp(-age * 2.5)) * uScale / -mv.z); gl_Position = projectionMatrix * mv; }`,
+      fragmentShader: `varying vec3 vC; varying float vA; void main(){ float d = length(gl_PointCoord - .5); if (d > .5) discard; gl_FragColor = vec4(vC * 1.3, vA * smoothstep(.5, 0., d)); }` });
+    const pts = new THREE.Points(g, R.sightMat); pts.frustumCulled = false; runGroup.add(pts); }
+  // cones: two instanced meshes per colour (ghost after the first sighting, solid once confirmed)
+  { const C = R.cones; R.coneSets = [0, 1, 2].map(c => { const idx = []; C.c.forEach((cc, i) => cc === c && idx.push(i));
+      const solid = new THREE.InstancedMesh(coneGeo, coneMat(c, false), Math.max(idx.length, 1)), ghost = new THREE.InstancedMesh(coneGeo, coneMat(c, true), Math.max(idx.length, 1));
+      solid.count = ghost.count = idx.length; solid.frustumCulled = ghost.frustumCulled = false; runGroup.add(solid, ghost); return { idx, solid, ghost, state: new Int8Array(idx.length).fill(-1) }; });
+    // a soft ring flashes on the ground when a cone is confirmed
+    R.rings = new THREE.InstancedMesh(new THREE.PlaneGeometry(1.6, 1.6).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ map: radial('255,255,255', '255,255,255', .9), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }), 64);
+    R.rings.count = 0; R.rings.frustumCulled = false; runGroup.add(R.rings); }
+  // confirmed cones as screen-space beacons: tiny real cones vanish from 200 m away, these do not
+  { const C = R.cones, n = C.x.length, pos = new Float32Array(n * 3), col = new Float32Array(n * 3), tc = new Float32Array(n);
+    for (let i = 0; i < n; i++) { pos[i * 3] = C.x[i]; pos[i * 3 + 1] = .3; pos[i * 3 + 2] = C.z[i]; COLS[C.c[i]].toArray(col, i * 3); tc[i] = C.conf[i]; }
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.BufferAttribute(col, 3)); g.setAttribute('t', new THREE.BufferAttribute(tc, 1));
+    R.beaconMat = new THREE.ShaderMaterial({ transparent: true, depthWrite: false, uniforms: { uT: { value: 0 } },
+      vertexShader: `attribute float t; attribute vec3 color; uniform float uT; varying vec3 vC; varying float vA; void main(){ vC = color; vec4 mv = modelViewMatrix * vec4(position, 1.);
+        float far = smoothstep(25., 70., -mv.z); vA = uT >= t ? far : 0.; gl_PointSize = vA > 0. ? 6. : 0.; gl_Position = projectionMatrix * mv; }`,
+      fragmentShader: `varying vec3 vC; varying float vA; void main(){ float d = length(gl_PointCoord - .5); if (d > .5) discard; gl_FragColor = vec4(mix(vec3(1.), vC, smoothstep(.15, .35, d)), vA * smoothstep(.5, .35, d)); }` });
+    const pts = new THREE.Points(g, R.beaconMat); pts.frustumCulled = false; runGroup.add(pts); }
+  // rays from the gopro to the cones it is seeing right now
+  { const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(120 * 6), 3)); g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(120 * 6), 3));
+    R.rays = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false })); R.rays.frustumCulled = false; runGroup.add(R.rays); }
+  // what the gopro can see, on the ground
+  if (R.fov) car.remove(R.fov);
+  { const f = R.camera.f, hf = Math.atan(320 / f), L = 14, s = new THREE.Shape(); s.moveTo(0, 0); for (let a = -hf; a <= hf + 1e-6; a += hf / 10) s.lineTo(Math.sin(a) * L, Math.cos(a) * L); s.lineTo(0, 0);
+    R.fov = new THREE.Mesh(new THREE.ShapeGeometry(s).rotateX(Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0x7fd6ff, transparent: true, opacity: .06, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending }));
+    R.fov.position.set(0, .02, R.camera.dx); car.add(R.fov); }
+  // timeline: chapters and a tick per confirmed cone
+  $('chaps').innerHTML = ''; const span = R.t1 - R.t0;
+  for (const [a, b, o] of R.chapters) { const d = document.createElement('div'); d.className = 'chap'; d.style.left = (100 * (a + o - R.t0) / span) + '%'; d.style.width = (100 * (b - a) / span) + '%'; $('chaps').appendChild(d); }
+  { const cv = $('marks'), w = cv.width = cv.clientWidth * 2, x = cv.getContext('2d'); cv.height = 24; x.clearRect(0, 0, w, 24);
+    R.cones.conf.forEach((t, i) => { x.fillStyle = CSS[R.cones.c[i]]; x.fillRect(w * (t - R.t0) / span, 6, 2, 12); }); }
+  // camera presets for this run
+  let x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9; for (let i = 0; i < P.x.length; i += 5) { x0 = Math.min(x0, P.x[i]); x1 = Math.max(x1, P.x[i]); z0 = Math.min(z0, P.z[i]); z1 = Math.max(z1, P.z[i]); }
+  R.center = new THREE.Vector3((x0 + x1) / 2, 0, (z0 + z1) / 2); R.size = Math.max(x1 - x0, z1 - z0);
+  vid.src = R.video; vid.load(); $('minHits').textContent = R.min_hits || 20;
+  setMode(mode); resizeOverlay();
+  $('boot').style.opacity = 0; setTimeout(() => $('boot').style.display = 'none', 600);
+  for (const b of $('runs').children) b.classList.toggle('on', b.dataset.run === name);
+}
+
+// ---------- per frame ----------
+const tmpC = new THREE.Color(), camPos = new THREE.Vector3(), fwd = new THREE.Vector3(), want = new THREE.Vector3(), look = new THREE.Vector3(), sCam = new THREE.Vector3(), sLook = new THREE.Vector3();
+let camInit = false, ringList = [];
+function update(dt) {
+  if (playing) { T += dt * rate; if (T >= R.t1) { T = R.t1; playing = false; $('play').textContent = '▶'; } }
+  const p = pose(T);
+  car.position.set(p.x, 0, p.z); car.rotation.y = Math.PI - p.yaw; body.rotation.x = -p.pitch;   // yaw is cw from north; model +z is the nose
+  R.sightMat.uniforms.uT.value = T; R.beaconMat.uniforms.uT.value = T;
+  { const d = camera.position.distanceTo(car.position); halo.scale.setScalar(Math.max(2.5, d * .05)); halo.material.opacity = THREE.MathUtils.smoothstep(d, 15, 60); }
+  // trail
+  { const P = R.path, i1 = lowerBound(P.t, T), pos = R.trail.geometry.attributes.position, col = R.trail.geometry.attributes.color; let n = 0;
+    const put = (x, z, px, pz, a) => { const dx = x - px, dz = z - pz, l = Math.hypot(dx, dz); if (l < .03) return; const w = .025 + .06 * a, nx = -dz / l * w, nz = dx / l * w;
+      pos.setXYZ(2 * n, x + nx, .04, z + nz); pos.setXYZ(2 * n + 1, x - nx, .04, z - nz); col.setXYZW(2 * n, 1, .05 + .12 * a, .08, a); col.setXYZW(2 * n + 1, 1, .05 + .12 * a, .08, a); n++; };
+    for (let i = Math.max(1, i1 - TRAIL + 1); i < i1 && n < TRAIL - 1; i++) { if (P.t[i] - P.t[i - 1] > 1) { n = 0; continue; } put(P.x[i], P.z[i], P.x[i - 1], P.z[i - 1], Math.max(0, 1 - (T - P.t[i]) / 16)); }
+    if (n) put(p.x, p.z, pos.getX(2 * n - 2) * .5 + pos.getX(2 * n - 1) * .5, pos.getZ(2 * n - 2) * .5 + pos.getZ(2 * n - 1) * .5, 1);
+    R.trail.geometry.setDrawRange(0, Math.max(0, (n - 1) * 6)); pos.needsUpdate = col.needsUpdate = true; }
+  // cones: only touch instances whose state changes, plus the ones still popping
+  const C = R.cones; let mapped = 0;
+  for (const set of R.coneSets) { let dirty = false;
+    for (let k = 0; k < set.idx.length; k++) { const ci = set.idx[k], st = T >= C.conf[ci] ? 2 : T >= C.first[ci] ? 1 : 0, age = T - C.conf[ci]; if (st === 2) mapped++;
+      if (st === set.state[k] && !(st === 2 && age < 1)) continue;
+      if (st === 2 && set.state[k] === 1 && age < 1 && ringList.length < 64) ringList.push([C.x[ci], C.z[ci], C.conf[ci]]);
+      set.state[k] = st; dirty = true; v3.set(C.x[ci], 0, C.z[ci]);
+      const pop = st === 2 ? (age < 1 ? 1 + .45 * Math.exp(-age * 6) * Math.sin(age * 14) : 1) : 1e-4;
+      set.solid.setMatrixAt(k, m4.compose(v3, q0, s3.setScalar(Math.max(pop, 1e-4)))); set.ghost.setMatrixAt(k, m4.compose(v3, q0, s3.setScalar(st === 1 ? 1 : 1e-4))); }
+    if (dirty) set.solid.instanceMatrix.needsUpdate = set.ghost.instanceMatrix.needsUpdate = true; }
+  ringList = ringList.filter(r => T - r[2] < 1 && T >= r[2]); R.rings.count = ringList.length;
+  ringList.forEach((r, i) => { const a = T - r[2]; R.rings.setMatrixAt(i, m4.compose(v3.set(r[0], .03, r[1]), q0, s3.setScalar(.4 + a * 2.2))); R.rings.setColorAt(i, tmpC.setScalar(1 - a)); });
+  if (ringList.length) { R.rings.instanceMatrix.needsUpdate = true; if (R.rings.instanceColor) R.rings.instanceColor.needsUpdate = true; }
+  // rays to this frame's sightings
+  const S = R.sightings, j1 = lowerBound(S.t, T + .05), j0 = lowerBound(S.t, T - .15), rp = R.rays.geometry.attributes.position, rc = R.rays.geometry.attributes.color;
+  camPos.set(0, R.camera.h, R.camera.dx).applyAxisAngle(THREE.Object3D.DEFAULT_UP, car.rotation.y).add(car.position);
+  let n = 0; for (let j = j0; j < j1 && n < 120; j++, n++) { const c = COLS[S.c[j]];
+    rp.setXYZ(2 * n, camPos.x, camPos.y, camPos.z); rp.setXYZ(2 * n + 1, S.x[j], .17, S.z[j]); rc.setXYZ(2 * n, c.r * .1, c.g * .1, c.b * .1); rc.setXYZ(2 * n + 1, c.r * 1.5, c.g * 1.5, c.b * 1.5); }
+  R.rays.geometry.setDrawRange(0, 2 * n); rp.needsUpdate = rc.needsUpdate = true;
+  // hud
+  $('sSpeed').innerHTML = Math.round(p.v * 3.6) + '<small>km/h</small>'; $('sView').textContent = n; $('sSight').textContent = lowerBound(S.t, T).toLocaleString(); $('sCones').textContent = mapped;
+  const span = R.t1 - R.t0, f = (100 * (T - R.t0) / span).toFixed(2) + '%'; $('fill').style.width = f; $('knob').style.left = f;
+  const mmss = s => String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(Math.floor(s % 60)).padStart(2, '0'); $('clock').textContent = mmss(T - R.t0) + ' / ' + mmss(span);
+  syncVideo(); drawBoxes(); moveCamera(p, dt);
+}
+function syncVideo() {
+  const tv = videoTime(T);
+  if (tv == null) { if ($('vidState').className) { $('vidState').textContent = '○ NOT RECORDED'; $('vidState').className = ''; } if (!vid.paused) vid.pause(); return; }
+  if (!$('vidState').className) { $('vidState').textContent = '● SYNCED'; $('vidState').className = 'live'; }
+  if (playing && rate <= 4) { if (vid.playbackRate !== rate) vid.playbackRate = rate; if (vid.paused) vid.play().catch(() => {}); if (Math.abs(vid.currentTime - tv) > .4 && !vid.seeking) vid.currentTime = tv; }
+  else { if (!vid.paused) vid.pause(); if (Math.abs(vid.currentTime - tv) > (playing ? .8 : .05) && !vid.seeking) vid.currentTime = tv; }
+}
+function resizeOverlay() { ov.width = ov.clientWidth * devicePixelRatio; ov.height = ov.clientHeight * devicePixelRatio; lastFrame = -1; }
+addEventListener('resize', resizeOverlay);
+function drawBoxes() {
+  const tv = videoTime(T), fr = tv == null ? -2 : Math.round(tv * 10); if (fr === lastFrame) return; lastFrame = fr;
+  const w = ov.width, h = ov.height; octx.clearRect(0, 0, w, h); if (tv == null) return;
+  const D = R.dets, a = lowerBound(D.t, fr / 10 - .049), b = lowerBound(D.t, fr / 10 + .049), sx = w / 640, sy = h / 360;
+  octx.lineWidth = 2 * devicePixelRatio;
+  for (let i = a; i < b; i++) { const hh = D.h[i], u = D.u[i], v = D.v[i] + R.camera.crop_top; octx.strokeStyle = CSS[D.c[i]]; octx.strokeRect((u - .36 * hh) * sx, (v - hh) * sy, .72 * hh * sx, hh * sy); }
+}
+let sYaw = null;
+function moveCamera(p, dt) {
+  const k = 1 - Math.exp(-dt * 4);
+  if (sYaw === null || !camInit) sYaw = p.yaw; sYaw += (p.yaw - sYaw) * Math.min(1, (1 - Math.exp(-dt * 3)) * Math.sqrt(playing ? rate : 1));
+  fwd.set(Math.sin(sYaw), 0, -Math.cos(sYaw));
+  const d = mode === 'overview' || mode === 'orbit' ? camera.position.distanceTo(controls.target) : mode === 'top' ? 36 : 8; scene.fog.near = d * 1.2 + 40; scene.fog.far = d * 3 + 220;
+  if (mode === 'orbit') { v3.set(p.x, .5, p.z).sub(controls.target); controls.target.add(v3); camera.position.add(v3); controls.update(); return; }
+  if (mode === 'overview') { controls.update(); return; }
+  if (mode === 'chase') { want.copy(fwd).multiplyScalar(-6.5).add(v3.set(p.x, 2.5, p.z)); look.copy(fwd).multiplyScalar(5).add(v3.set(p.x, .5, p.z)); }
+  if (mode === 'onboard') { fwd.set(Math.sin(p.yaw), 0, -Math.cos(p.yaw)); want.set(0, R.camera.h + .45, R.camera.dx - .7).applyAxisAngle(THREE.Object3D.DEFAULT_UP, car.rotation.y).add(car.position); look.copy(fwd).multiplyScalar(10).add(want); look.y -= 10 * Math.tan(R.camera.pitch + p.pitch); }
+  if (mode === 'top') { want.set(p.x, 36, p.z + .01); look.set(p.x, 0, p.z); }
+  camInit = true; camera.position.copy(want); camera.lookAt(look);
+}
+function setMode(m) {
+  mode = m; camInit = false; camera.fov = m === 'onboard' ? THREE.MathUtils.radToDeg(2 * Math.atan(176 / R.camera.f)) : 55; camera.updateProjectionMatrix();
+  controls.enabled = m === 'orbit' || m === 'overview';
+  if (m === 'overview') { controls.target.copy(R.center); camera.position.copy(R.center).add(v3.set(R.size * .2, R.size * .55, R.size * .45)); }
+  if (m === 'orbit') { const p = pose(T); controls.target.set(p.x, .5, p.z); camera.position.set(p.x + 5, 3, p.z + 5); }
+  for (const b of $('cams').children) b.classList.toggle('on', b.dataset.mode === m);
+}
+
+// ---------- ui ----------
+const MODES = [['chase', 'Chase'], ['onboard', 'Onboard'], ['orbit', 'Orbit'], ['top', 'Top'], ['overview', 'Overview']];
+MODES.forEach(([m, label], i) => { const b = document.createElement('button'); b.className = 'pill'; b.textContent = `${i + 1} ${label}`; b.dataset.mode = m; b.onclick = () => setMode(m); $('cams').appendChild(b); });
+[1, 2, 4, 8, 16].forEach(s => { const b = document.createElement('button'); b.className = 'pill' + (s === rate ? ' on' : ''); b.textContent = s + '×'; b.onclick = () => { rate = s; for (const x of $('speeds').children) x.classList.toggle('on', x === b); }; $('speeds').appendChild(b); });
+const togglePlay = () => { if (T >= R.t1) T = R.t0; playing = !playing; $('play').textContent = playing ? '❚❚' : '▶'; };
+$('play').onclick = togglePlay;
+const seekTo = e => { const r = $('bar').getBoundingClientRect(); T = R.t0 + Math.min(Math.max((e.clientX - r.left) / r.width, 0), 1) * (R.t1 - R.t0); camInit = false; for (const s of R.coneSets) s.state.fill(-1); };
+$('bar').addEventListener('pointerdown', e => { seekTo(e); const mv = ev => seekTo(ev); addEventListener('pointermove', mv); addEventListener('pointerup', () => removeEventListener('pointermove', mv), { once: true }); });
+addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
+  if (/^Digit[1-5]$/.test(e.code)) setMode(MODES[+e.code.slice(5) - 1][0]);
+  if (e.code === 'ArrowRight' || e.code === 'ArrowLeft') { T = Math.min(R.t1, Math.max(R.t0, T + (e.code === 'ArrowRight' ? 10 : -10))); for (const s of R.coneSets) s.state.fill(-1); }
+  if (e.code === 'KeyV') $('video').style.display = $('video').style.display === 'none' ? '' : 'none'; });
+const runs = await fetch('data/runs.json').then(r => r.json()).catch(() => ['may12']);
+for (const name of runs) { const b = document.createElement('button'); b.className = 'pill'; b.textContent = NAMES[name] || name; b.dataset.run = name; b.onclick = () => loadRun(name); $('runs').appendChild(b); }
+await loadRun(runs.includes('may12') ? 'may12' : runs[0]);
+T = R.t0 + 30; togglePlay();
+window.__viz = { renderer, frame: dt => { update(dt); renderer.render(scene, camera); } };   // for profiling from the console
+let last = performance.now();
+renderer.setAnimationLoop(() => { const now = performance.now(), dt = Math.min((now - last) / 1000, .1); last = now; update(dt); renderer.render(scene, camera); });
+</script>
+</body>
+</html>

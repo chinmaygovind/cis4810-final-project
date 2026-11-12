@@ -14,7 +14,7 @@ from cone_det import decode
 DIR = 'data/rev11/GoPro'
 VIDEOS = {  # file stem -> log day (from the video titles)
     '02_5_12_Endurance_Run': '2026-05-12', '03_5_2_Endurance_Testing_Owen': '2026-05-02', '04_4.9.26_0.75_endurance': '2026-04-09',
-    '05_3.22.26_Driver_Selection_-_JC': '2026-03-22', '06_3.22.26_Driver_Selection_-_Leshinskie': '2026-03-22',
+    '05_3.22.26_Driver_Selection_-_JC': '2026-03-22', '01_First_Person_POV_Accel_Run': None, '06_3.22.26_Driver_Selection_-_Leshinskie': '2026-03-22',
     '07_3.22.26_Driver_Selection_-_Theo': '2026-03-22', '08_3.22.26_Driver_Selection_-_Owen': '2026-03-22'}
 FPS, W, H = 10, 640, 352           # frames go 1280x720 -> 640x360 -> top 8 rows dropped -> 640x352 (no squash)
 
@@ -28,7 +28,11 @@ def fetch_day(day, password=None):
     if not os.path.exists(out):
         U = 'https://dataserver.pennelectricracing.com'
         tok = requests.post(U + '/api/v1/auth/team-internal-programmatic/token', json={'password': password or os.environ['PER_PW']}).json()['token']
-        q = lambda sql: requests.post(U + '/api/v1/timeline/query', headers={'Authorization': 'Bearer ' + tok}, json={'sql': sql, 'max_rows': 2000000}).json()
+        def q(sql):
+            for attempt in range(4):                                          # the link drops big responses now and then
+                try: return requests.post(U + '/api/v1/timeline/query', headers={'Authorization': 'Bearer ' + tok}, json={'sql': sql, 'max_rows': 2000000}, timeout=600).json()
+                except requests.RequestException:
+                    if attempt == 3: raise
         ids = {234069: 'lat', 234070: 'lon', 234085: 'yaw', 234083: 'pitch'}
         a, b = [int(pd.Timestamp(f'{day} {h}', tz='UTC').timestamp() * 1e6) for h in ('00:00', '23:59:59')]
         v = 'CASE WHEN var_id = 234085 THEN degrees(atan2(avg(sin(radians(value))), avg(cos(radians(value))))) ELSE avg(value) END'
