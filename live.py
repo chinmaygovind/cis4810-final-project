@@ -1,7 +1,9 @@
 """Live cone mapping: one camera frame + the car's current pose in, updated cone map out. Built to run on the car.
 
-Per frame: ConeDet (GPU, fp16) -> ground projection with the IMU pitch -> incremental tracker -> when a track ends, merge it
-into the map through a 1 m spatial hash; a cone is confirmed on its 2nd pass. Every step is O(detections in the frame).
+Per frame: ConeDet (GPU, fp16) -> ground projection with the IMU pitch -> incremental tracker -> map through a 1 m spatial hash.
+A cone is confirmed on its FIRST approach, once a track has followed it for `min_frames` frames (0.3 s, ~10 m ahead of the car),
+and later passes refine it: a new pass joins the nearest cone within `assoc` m (its first estimate is from ~10 m away and often
+1-2 m off), the rest of that pass's close-up sightings go into the same cone, and cones that end up within `merge` m are merged.
 The camera model comes from a one-time mount calibration (gopro_map.self_calibrate or a checkerboard), not per run.
 
 Replay a recorded run as if live and time every stage:   python live.py may12
@@ -14,15 +16,18 @@ from cone_det import ConeDet, decode, IN_H, IN_W
 
 
 class LiveMapper:
-    def __init__(self, model, camera, min_frames=9, gate=1.5, idle=0.6, merge=1.0, passes=2, max_range=15.0, car_mask=(179, 448, 218)):
+    def __init__(self, model, camera, min_frames=9, gate=1.5, idle=0.6, assoc=1.5, merge=1.0, max_range=15.0, car_mask=(179, 448, 218)):
         """camera = (focal px, k1 radial distortion, height m, pitch rad, camera metres ahead of the gps point), for 640x352 frames.
-        car_mask = (u0, u1, v_top): boxes whose foot lands on the car's own bodywork are ignored."""
-        self.model, self.dev = model.eval(), next(model.parameters()).device
+        car_mask = (u0, u1, v_top): boxes whose foot lands on the car's own bodywork are ignored.
+        assoc: a new pass joins the nearest cone within this (its first estimate is from ~10 m away, often 1-2 m off);
+        merge: two cones closer than this become one (FSAE cones never are)."""
+        self.model, self.dev = (model.eval(), next(model.parameters()).device) if model is not None else (None, torch.device('cpu'))
         self.f, self.k1, self.h, self.pitch, self.dx = camera
-        self.min_frames, self.gate, self.idle, self.merge, self.passes, self.max_range, self.car_mask = min_frames, gate, idle, merge, passes, max_range, car_mask
-        self.open = []                                          # open tracks: [sx, sy, sw, t_first, t_last, n, v0, v1, v2]
-        self.cones = []                                         # cones: [sx, sy, sw, passes, v0, v1, v2, t_confirmed or nan]
+        self.min_frames, self.gate, self.idle, self.assoc, self.merge, self.max_range, self.car_mask = min_frames, gate, idle, assoc, merge, max_range, car_mask
+        self.open = []                                          # open tracks: [sx, sy, sw, t_first, t_last, n, v0, v1, v2, snapshot or None]
+        self.cones = []                                         # cones: [sx, sy, sw, passes, v0, v1, v2, t_confirmed]
         self.grid = defaultdict(list); self.cell = []           # 1 m cell -> cone indices, and each cone's current cell
+        self.merged = {}                                        # merged-away cone -> the cone that absorbed it
         self.timing = defaultdict(float); self.frames = 0
 
     @torch.no_grad()
@@ -53,7 +58,7 @@ class LiveMapper:
         """Associate this frame's sightings with open tracks (nearest within the gate), start new ones, close idle ones."""
         still = []
         for k in self.open:
-            if t - k[4] > self.idle: self._commit(k, t)
+            if t - k[4] > self.idle: self._close(k, t)
             else: still.append(k)
         self.open = still
         for e, n, c, r, sc in w:
@@ -61,36 +66,46 @@ class LiveMapper:
             for k in self.open:
                 d = np.hypot(k[0] / k[2] - e, k[1] / k[2] - n)
                 if d < bd: best, bd = k, d
-            if best is None: best = [0., 0., 0., t, t, 0, 0., 0., 0.]; self.open.append(best)
+            if best is None: best = [0., 0., 0., t, t, 0, 0., 0., 0., None]; self.open.append(best)
             best[0] += wt * e; best[1] += wt * n; best[2] += wt; best[4] = t; best[5] += 1; best[6 + int(c)] += wt * sc
+            if best[5] == self.min_frames:                      # followed long enough: confirm now, while still approaching
+                best[9] = (list(best[:9]), self._commit(best[:9], t))   # (what was committed, into which cone)
 
-    def _commit(self, k, t):
-        """A pass is over: fold its estimate into the nearest cone (or start one); confirm on the 2nd pass."""
-        if k[5] < self.min_frames: return
+    def _close(self, k, t):
+        """A pass is over: fold what the track saw after it confirmed (the close-up, best part) into its cone."""
+        if k[9] is None: return                                 # never reached min_frames: noise
+        snap, i = k[9]; d = [a - b for a, b in zip(k[:9], snap)]
+        while self.cones[i][2] == 0: i = self.merged[i]       # its cone was merged into another since
+        if d[2] > 0: self._commit(d, t, new_pass=False, into=i)
+
+    def _commit(self, k, t, new_pass=True, into=None):
+        """Fold a track estimate into cone `into`, else the nearest cone within `merge` (or start one, confirmed at once).
+        Returns the cone's index. The rest of a track always goes into the cone its start confirmed, so the cone slides from its
+        far-off first estimate to the close-up one instead of leaving a duplicate behind."""
         e, n = k[0] / k[2], k[1] / k[2]; cx, cy = int(np.floor(e)), int(np.floor(n))
-        best, bd = None, self.merge
-        for gx in (cx - 1, cx, cx + 1):
-            for gy in (cy - 1, cy, cy + 1):
+        best, bd = into, (0 if into is not None else self.assoc)
+        R = int(np.ceil(max(self.assoc, self.merge)))          # 1 m cells: look far enough for both radii
+        for gx in range(cx - R, cx + R + 1):
+            for gy in range(cy - R, cy + R + 1):
                 for i in self.grid[(gx, gy)]:
                     c = self.cones[i]; d = np.hypot(c[0] / c[2] - e, c[1] / c[2] - n)
                     if d < bd: best, bd = i, d
         if best is None:
-            self.cones.append([k[0], k[1], k[2], 1, k[6], k[7], k[8], np.nan]); self.cell.append(None); self._file(len(self.cones) - 1); return
+            self.cones.append([k[0], k[1], k[2], 1, k[6], k[7], k[8], t]); self.cell.append(None); self._file(len(self.cones) - 1); return len(self.cones) - 1
         c = self.cones[best]
-        c[0] += k[0]; c[1] += k[1]; c[2] += k[2]; c[3] += 1; c[4] += k[6]; c[5] += k[7]; c[6] += k[8]
-        if c[3] >= self.passes and np.isnan(c[7]): c[7] = t
+        c[0] += k[0]; c[1] += k[1]; c[2] += k[2]; c[3] += new_pass; c[4] += k[6]; c[5] += k[7]; c[6] += k[8]
         self._file(best)
         # the update moved this cone: if it now sits within `merge` of another cone they are one cone (FSAE cones never are that close)
         e, n = c[0] / c[2], c[1] / c[2]; nx, ny = self.cell[best]
-        for gx in (nx - 1, nx, nx + 1):
-            for gy in (ny - 1, ny, ny + 1):
+        for gx in range(nx - R, nx + R + 1):
+            for gy in range(ny - R, ny + R + 1):
                 for j in list(self.grid[(gx, gy)]):
                     o = self.cones[j]
                     if j == best or np.hypot(o[0] / o[2] - e, o[1] / o[2] - n) >= self.merge: continue
                     for q in range(7): c[q] += o[q]
-                    if c[3] >= self.passes: c[7] = np.nanmin([t if np.isnan(c[7]) else c[7], o[7]])
-                    self.grid[self.cell[j]].remove(j); self.cell[j] = None; o[:] = [0., 0., 0., 0, 0., 0., 0., np.nan]
-        self._file(best)
+                    c[7] = min(c[7], o[7])
+                    self.grid[self.cell[j]].remove(j); self.cell[j] = None; o[:] = [0., 0., 0., 0, 0., 0., 0., np.nan]; self.merged[j] = best
+        self._file(best); return best
 
     def _file(self, i):
         """Keep cone i in the grid cell of its current position (cells are tracked explicitly, so a merge can't desync them)."""
@@ -99,10 +114,13 @@ class LiveMapper:
         if self.cell[i] is not None: self.grid[self.cell[i]].remove(i)
         self.grid[cell].append(i); self.cell[i] = cell
 
-    def step(self, t, frame, pose):
-        """One live frame. pose = (east m, north m, yaw rad cw from north, car pitch rad) at the frame's time."""
-        a = time.perf_counter(); det = self.detect(frame)
-        if self.dev.type == 'cuda': torch.cuda.synchronize()
+    def step(self, t, frame, pose, det=None):
+        """One live frame. pose = (east m, north m, yaw rad cw from north, car pitch rad) at the frame's time.
+        det: already-run detections [u_foot, v_foot, colour, score] (replaying a recording) instead of a frame."""
+        a = time.perf_counter()
+        if det is None:
+            det = self.detect(frame)
+            if self.dev.type == 'cuda': torch.cuda.synchronize()
         b = time.perf_counter(); w = self.to_world(det, pose)
         c = time.perf_counter(); self.track(t, w)
         d = time.perf_counter()
@@ -110,9 +128,19 @@ class LiveMapper:
         return det, w
 
     def confirmed(self):
-        """Current map: rows [east, north, colour, passes] for cones seen on >= `passes` passes."""
-        C = np.array(self.cones).reshape(-1, 8); C = C[(C[:, 3] >= self.passes) & (C[:, 2] > 0)]
-        return np.c_[C[:, 0] / C[:, 2], C[:, 1] / C[:, 2], np.argmax(C[:, 4:7], 1), C[:, 3]]
+        """Current map: rows [east, north, colour, passes, t_confirmed, colour share]."""
+        C = np.array(self.cones).reshape(-1, 8); C = C[C[:, 2] > 0]; v = C[:, 4:7]
+        return np.c_[C[:, 0] / C[:, 2], C[:, 1] / C[:, 2], np.argmax(v, 1), C[:, 3], C[:, 7], v.max(1) / np.maximum(v.sum(1), 1e-9)]
+
+
+def map_sightings(w, **kw):
+    """Run the live mapper's tracking + map over already-placed sightings (rows [east, north, colour, t, range, score], e.g.
+    gopro_map.place), frame by frame in time order, exactly as on the car minus the detector. -> confirmed() at the end."""
+    L = LiveMapper(None, (1, 0, 1, 0, 0), **kw); w = w[np.argsort(w[:, 3], kind='stable')]
+    ts, idx = np.unique(w[:, 3], return_index=True)
+    for t, a, b in zip(ts, idx, np.r_[idx[1:], len(w)]): L.track(t, w[a:b][:, [0, 1, 2, 4, 5]])
+    for o in list(L.open): L._close(o, 1e18)
+    return L.confirmed()
 
 
 def export_onnx(ckpt='models/cone_det.pt', out='models/cone_det.onnx'):
@@ -145,11 +173,11 @@ if __name__ == '__main__':
             pose = (np.interp(tl, log['t'], log['e']), np.interp(tl, log['t'], log['n']), np.interp(tl, log['t'], log['yaw']), np.interp(tl, log['t'], log['pitch']) - p0)
             L.step(tl, frame, pose); video_s = tv
         t_prev = time.perf_counter()
-    for k in list(L.open): L._commit(k, 1e18)
+    for k in list(L.open): L._close(k, 1e18)
     wall = time.perf_counter() - wall0; n = L.frames
     print(f'{run}: {n} frames ({n / 30 / 60:.1f} min of video at 30 fps)')
     for k, v in L.timing.items(): print(f'  {k:<10} {1000 * v / n:6.2f} ms/frame')
     tot = sum(L.timing.values()) / n
     print(f'  {"total":<10} {1000 * tot:6.2f} ms/frame  ->  {1 / tot:.0f} fps possible, {1 / tot / 30:.1f}x real time (camera is 30 fps)')
     print(f'  (video decoding, which a live camera does not need: {1000 * decode_s / max(n, 1):.2f} ms/frame)')
-    C = L.confirmed(); print(f'  map: {len(C)} confirmed cones, {len(L.cones)} candidates')
+    C = L.confirmed(); print(f'  map: {len(C)} cones, confirmed on the first approach; {(C[:, 3] >= 2).sum()} seen again on a later pass')

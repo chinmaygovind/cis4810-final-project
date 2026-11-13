@@ -8,10 +8,11 @@ import numpy as np, torch
 sys.path.insert(0, '.'); sys.path.append('../driverless-perception/src')
 import gopro_map as G, rev11_map as R
 from eval_det import load_new
+from live import map_sightings
 
 RUNS = {  # stem, log day, chapters [(video t0, t1, log offset)] from gopro_map.sync (every 60 s window in a chapter agrees)
     'may12': ('02_5_12_Endurance_Run', '2026-05-12', [(95, 1305, 1778599210.1), (1305, 2880, 1778599233.2)], 3),
-    'may2': ('03_5_2_Endurance_Testing_Owen', '2026-05-02', [(45, 1035, 1777737107.0)], 2),        # 360p upload: fewer frames per pass
+    'may2': ('03_5_2_Endurance_Testing_Owen', '2026-05-02', [(45, 1035, 1777737107.0)], 3),        # 360p upload, and the camera gets moved: the noisiest run
     'apr9': ('04_4.9.26_0.75_endurance', '2026-04-09', [(135, 1335, 1775742027.8), (1335, 1935, 1775744714.9)], 3),
     # 3/22 driver selection: portrait phone behind the driver (gopro_map.CROP), one chapter each, synced at corr 0.8-0.99
     'mar22_jc': ('05_3.22.26_Driver_Selection_-_JC', '2026-03-22', [(2, 355, 1774190729.7)], 3),
@@ -19,7 +20,7 @@ RUNS = {  # stem, log day, chapters [(video t0, t1, log offset)] from gopro_map.
     'mar22_theo': ('07_3.22.26_Driver_Selection_-_Theo', '2026-03-22', [(2, 470, 1774189468.0)], 3),
     'mar22_owen': ('08_3.22.26_Driver_Selection_-_Owen', '2026-03-22', [(2, 392, 1774188802.7)], 3),
 }   # last field: sightings a pass needs to count (a cone is confirmed once it is seen on 2 passes)
-PASSES = 2
+PASSES = 1                                                      # cones confirm on the first approach (live.LiveMapper)
 DET_FPS = 30                                                    # the detector runs on every frame of the 30 fps video
 r3 = lambda a, k=3: np.round(np.asarray(a, float), k).tolist()
 
@@ -48,10 +49,10 @@ def make(run, model):
         x, _ = G.self_calibrate(det, log, offset, x0, p0, lambda t: t < cut); np.save(cal, x)
     w = G.place(det, log, offset, x, p0)
     MIN_FRAMES *= DET_FPS // 10                                     # the per-pass minimum was set for 10 fps
-    tr = G.tracks(w); tr = tr[tr[:, 5] >= MIN_FRAMES]                 # one estimate per cone per pass
-    cones = G.cones_from_tracks(tr, min_passes=PASSES, min_frames=MIN_FRAMES)
+    tr = G.tracks(w); tr = tr[tr[:, 5] >= MIN_FRAMES]                 # one estimate per cone per pass (the dots)
     tr = tr[np.argsort(tr[:, 4])]                                       # by the time the pass ended (the viewer counts with a binary search)
-    first, conf = cones[:, 5], cones[:, 4]
+    cones = map_sightings(w, min_frames=MIN_FRAMES)                     # the live mapper: confirmed on the first approach, ~10 m ahead
+    first = conf = cones[:, 4]
     # car path in the synced chapters, 10 Hz
     T0 = min(offset(np.array([a + 1e-3]))[0] for a, _, _ in spans)
     m = np.zeros(len(log['t']), bool)
@@ -70,12 +71,13 @@ def make(run, model):
         dets=dict(t=r3(dv[:, 0], 1), u=r3(dv[:, 1], 1), v=r3(dv[:, 2], 1), h=r3(dv[:, 3], 1), c=dv[:, 4].astype(int).tolist()),   # 10 fps for the video overlay
         sightings=dict(x=r3(X(w[::3, 0]), 2), z=r3(Z(w[::3, 1]), 2), c=w[::3, 2].astype(int).tolist(), t=r3(w[::3, 3] - T0, 2)),   # every 3rd: only the shimmer and rays use them
         tracks=dict(x=r3(X(tr[:, 0]), 2), z=r3(Z(tr[:, 1]), 2), c=tr[:, 2].astype(int).tolist(), t=r3(tr[:, 4] - T0, 2)),
-        cones=dict(x=r3(X(cones[:, 0]), 2), z=r3(Z(cones[:, 1]), 2), c=cones[:, 2].astype(int).tolist(), passes=cones[:, 3].astype(int).tolist(), share=r3(cones[:, 6], 2),
+        cones=dict(x=r3(X(cones[:, 0]), 2), z=r3(Z(cones[:, 1]), 2), c=cones[:, 2].astype(int).tolist(), passes=cones[:, 3].astype(int).tolist(), share=r3(cones[:, 5], 2),
                    first=r3(np.array(first) - T0, 2), conf=r3(np.array(conf) - T0, 2)),
     )
     os.makedirs('viz/data', exist_ok=True)
     json.dump(out, open(f'viz/data/{run}.json', 'w'), separators=(',', ':'))
-    print(run, f'{len(out["path"]["t"])} path pts, {len(w)} sightings, {len(tr)} pass-tracks, {len(cones)} cones, camera {np.round(x, 3)}',
+    ahead = np.hypot(np.interp(cones[:, 4], log['t'], log['e']) - cones[:, 0], np.interp(cones[:, 4], log['t'], log['n']) - cones[:, 1])
+    print(run, f'confirmed a median {np.median(ahead):.1f} m from the car (p10 {np.percentile(ahead, 10):.1f} m),', f'{len(out["path"]["t"])} path pts, {len(w)} sightings, {len(tr)} pass-tracks, {len(cones)} cones, camera {np.round(x, 3)}',
           f'{os.path.getsize(f"viz/data/{run}.json") / 1e6:.1f} MB')
 
 
@@ -88,7 +90,7 @@ SKIDPAD = {  # Ray-Ban Meta clips worn by the driver: log, steering log, clips (
 def make_skidpad(run, model, max_range=6):
     """The glasses runs in the same format. The camera moves with the driver's head, so the onboard view is only approximate;
     sightings come from rev11_map (per-frame horizon fit + head yaw from the cockpit and the map), then the same
-    tracks -> cones_from_tracks as the GoPro runs, so cones confirm (and pop in) the same way."""
+    live mapper as the GoPro runs, so cones confirm (and pop in) the same way."""
     logf, steer_f, clips = SKIDPAD[run]
     log = R.load_log(logf)
     coarse = R.sync(log)[0] if run == 'jun9_skidpad' else R.joint_offset(clips, log, steer_f)[0]
@@ -112,8 +114,8 @@ def make_skidpad(run, model, max_range=6):
         W_all.append(np.c_[w, t, np.hypot(g[:, 1], g[:, 2]), np.ones(len(g))][moving])
         dets.append(np.c_[det[:, 0] + C0, det[:, 1:]]); spans.append((C0, C0 + dur, t0 - C0)); C0 += dur
     w = np.vstack(W_all); det = np.vstack(dets)
-    tr = G.tracks(w); tr = tr[tr[:, 5] >= 3]
-    cones = G.cones_from_tracks(tr, min_passes=PASSES, min_frames=3); tr = tr[np.argsort(tr[:, 4])]
+    tr = G.tracks(w); tr = tr[tr[:, 5] >= 3]; tr = tr[np.argsort(tr[:, 4])]
+    cones = map_sightings(w, min_frames=3)                              # 10 fps: 3 frames = the same 0.3 s as the GoPro runs
     T0 = min(o + a for a, _, o in spans) - 5; T1 = max(o + b for _, b, o in spans) + 5
     m = (log['t'] >= T0) & (log['t'] <= T1)
     e0, n0 = np.median(log['e'][m]), np.median(log['n'][m]); X = lambda e: e - e0; Z = lambda n: -(n - n0)
@@ -128,8 +130,8 @@ def make_skidpad(run, model, max_range=6):
         dets=dict(t=r3(det[:, 0], 1), u=r3(det[:, 1], 1), v=r3(det[:, 2], 1), h=r3(det[:, 3], 1), c=det[:, 4].astype(int).tolist()),
         sightings=dict(x=r3(X(w[:, 0]), 2), z=r3(Z(w[:, 1]), 2), c=w[:, 2].astype(int).tolist(), t=r3(w[:, 3] - T0, 2)),
         tracks=dict(x=r3(X(tr[:, 0]), 2), z=r3(Z(tr[:, 1]), 2), c=tr[:, 2].astype(int).tolist(), t=r3(tr[:, 4] - T0, 2)),
-        cones=dict(x=r3(X(cones[:, 0]), 2), z=r3(Z(cones[:, 1]), 2), c=cones[:, 2].astype(int).tolist(), passes=cones[:, 3].astype(int).tolist(), share=r3(cones[:, 6], 2),
-                   first=r3(cones[:, 5] - T0, 2), conf=r3(cones[:, 4] - T0, 2)),
+        cones=dict(x=r3(X(cones[:, 0]), 2), z=r3(Z(cones[:, 1]), 2), c=cones[:, 2].astype(int).tolist(), passes=cones[:, 3].astype(int).tolist(), share=r3(cones[:, 5], 2),
+                   first=r3(cones[:, 4] - T0, 2), conf=r3(cones[:, 4] - T0, 2)),
     )
     json.dump(out, open(f'viz/data/{run}.json', 'w'), separators=(',', ':'))
     print(run, f'{len(w)} sightings, {len(tr)} pass-tracks, {len(cones)} cones', f'{os.path.getsize(f"viz/data/{run}.json") / 1e6:.1f} MB')
