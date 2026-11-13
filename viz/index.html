@@ -63,7 +63,7 @@
   <div class="stat"><div class="k">Pass estimates</div><div class="v" id="sSight">0</div></div>
   <div class="stat"><div class="k">Cones mapped</div><div class="v" id="sCones">0</div></div>
 </div>
-<div id="legend" class="glass"><span><i class="dot" style="background:var(--blue)"></i>blue</span><span><i class="dot" style="background:var(--yellow)"></i>yellow</span><span><i class="dot" style="background:var(--orange)"></i>orange</span><span>dot = one pass's estimate · ghost = seen once · solid = confirmed on 2 passes</span></div>
+<div id="legend" class="glass"><span><i class="dot" style="background:var(--blue)"></i>blue</span><span><i class="dot" style="background:var(--yellow)"></i>yellow</span><span><i class="dot" style="background:var(--orange)"></i>orange</span><span>dot = one pass's estimate · a cone appears once it is confirmed on 2 passes</span></div>
 <div id="cams" class="glass pills"></div>
 <div id="help" class="glass"><kbd>space</kbd> play · <kbd>1</kbd>–<kbd>5</kbd> camera · <kbd>←</kbd><kbd>→</kbd> 10 s · <kbd>V</kbd> video · drag to look around</div>
 <div id="video" class="glass"><div class="wrap"><video id="vid" muted playsinline preload="auto"></video><canvas id="ov"></canvas></div><div class="cap"><span>GOPRO · LIVE DETECTIONS</span><span id="vidState" class="live">● SYNCED</span></div></div>
@@ -134,9 +134,10 @@ const coneGeo = (() => { const prof = [[0, 0], [.114, 0], [.114, .025], [.1, .02
   out.setAttribute('position', new THREE.BufferAttribute(pos, 3)); out.computeVertexNormals();
   const st = new Float32Array(pos.length / 3); for (let i = 0; i < st.length; i++) { const y = pos[i * 3 + 1]; st[i] = y > .12 && y < .2 ? 1 : 0; }
   out.setAttribute('stripe', new THREE.BufferAttribute(st, 1)); return out; })();
-const coneMat = (c, ghost) => { const m = new THREE.MeshLambertMaterial({ color: HEX[c], transparent: ghost, opacity: ghost ? .32 : 1, depthWrite: !ghost, emissive: ghost ? HEX[c] : 0x000000, emissiveIntensity: ghost ? .5 : 0 });
-  m.onBeforeCompile = s => { s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nattribute float stripe; varying float vS;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvS = stripe;');
-    s.fragmentShader = s.fragmentShader.replace('#include <common>', '#include <common>\nvarying float vS;').replace('#include <color_fragment>', `#include <color_fragment>\ndiffuseColor.rgb = mix(diffuseColor.rgb, vec3(${new THREE.Color(STRIPE[c]).toArray().map(v => v.toFixed(3))}), vS);`); };
+const coneMat = c => { const m = new THREE.MeshLambertMaterial({ color: HEX[c] });   // aGlow: per-instance glow while a cone pops in
+  m.onBeforeCompile = s => { s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nattribute float stripe; attribute float aGlow; varying float vS; varying float vG;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvS = stripe; vG = aGlow;');
+    s.fragmentShader = s.fragmentShader.replace('#include <common>', '#include <common>\nvarying float vS; varying float vG;').replace('#include <color_fragment>', `#include <color_fragment>\ndiffuseColor.rgb = mix(diffuseColor.rgb, vec3(${new THREE.Color(STRIPE[c]).toArray().map(v => v.toFixed(3))}), vS);`)
+      .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ntotalEmissiveRadiance += (diffuseColor.rgb + .35) * vG * 2.5;'); };
   return m; };
 
 // ---------- run state ----------
@@ -194,10 +195,11 @@ async function loadRun(name) {
       fragmentShader: `varying vec3 vC; varying float vA, vF; void main(){ float d = length(gl_PointCoord - .5); if (d > .5) discard;
         vec3 c = mix(vC, vec3(1.), .25 * vF + .3 * smoothstep(.32, .5, d)); gl_FragColor = vec4(c, vA * (.85 * smoothstep(.5, .4, d))); }` });
     const pts = new THREE.Points(g, R.trackMat); pts.frustumCulled = false; runGroup.add(pts); }
-  // cones: two instanced meshes per colour (ghost after the first sighting, solid once confirmed)
+  // cones: one instanced mesh per colour; a cone only exists once it is confirmed, then pops in glowing
   { const C = R.cones; R.coneSets = [0, 1, 2].map(c => { const idx = []; C.c.forEach((cc, i) => cc === c && idx.push(i));
-      const solid = new THREE.InstancedMesh(coneGeo, coneMat(c, false), Math.max(idx.length, 1)), ghost = new THREE.InstancedMesh(coneGeo, coneMat(c, true), Math.max(idx.length, 1));
-      solid.count = ghost.count = idx.length; solid.frustumCulled = ghost.frustumCulled = false; runGroup.add(solid, ghost); return { idx, solid, ghost, state: new Int8Array(idx.length).fill(-1) }; });
+      const g = coneGeo.clone(), glow = new THREE.InstancedBufferAttribute(new Float32Array(Math.max(idx.length, 1)), 1); g.setAttribute('aGlow', glow);
+      const solid = new THREE.InstancedMesh(g, coneMat(c), Math.max(idx.length, 1));
+      solid.count = idx.length; solid.frustumCulled = false; runGroup.add(solid); return { idx, solid, glow, state: new Int8Array(idx.length).fill(-1) }; });
     // a soft ring flashes on the ground when a cone is confirmed
     R.rings = new THREE.InstancedMesh(new THREE.PlaneGeometry(1.6, 1.6).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ map: radial('255,255,255', '255,255,255', .9), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }), 64);
     R.rings.count = 0; R.rings.frustumCulled = false; runGroup.add(R.rings); }
@@ -235,7 +237,7 @@ async function loadRun(name) {
 
 // ---------- per frame ----------
 const tmpC = new THREE.Color(), camPos = new THREE.Vector3(), fwd = new THREE.Vector3(), want = new THREE.Vector3(), look = new THREE.Vector3(), sCam = new THREE.Vector3(), sLook = new THREE.Vector3();
-let camInit = false, ringList = [];
+let camInit = false, ringList = []; const POP = 1.5;   // seconds a newly confirmed cone pops and glows
 function update(dt) {
   if (playing) { T += dt * rate; if (T >= R.t1) { T = R.t1; playing = false; $('play').textContent = '▶'; } }
   const p = pose(T);
@@ -252,14 +254,15 @@ function update(dt) {
   // cones: only touch instances whose state changes, plus the ones still popping
   const C = R.cones; let mapped = 0;
   for (const set of R.coneSets) { let dirty = false;
-    for (let k = 0; k < set.idx.length; k++) { const ci = set.idx[k], st = T >= C.conf[ci] ? 2 : T >= C.first[ci] ? 1 : 0, age = T - C.conf[ci]; if (st === 2) mapped++;
-      if (st === set.state[k] && !(st === 2 && age < 1)) continue;
-      if (st === 2 && set.state[k] === 1 && age < 1 && ringList.length < 64) ringList.push([C.x[ci], C.z[ci], C.conf[ci]]);
+    for (let k = 0; k < set.idx.length; k++) { const ci = set.idx[k], st = T >= C.conf[ci] ? 2 : 0, age = T - C.conf[ci], live = st === 2 && age < POP; if (st) mapped++;
+      if (st === set.state[k] && !live) continue;
+      if (live && set.state[k] !== 2 && ringList.length < 64) ringList.push([C.x[ci], C.z[ci], C.conf[ci]]);
       set.state[k] = st; dirty = true; v3.set(C.x[ci], 0, C.z[ci]);
-      const pop = st === 2 ? (age < 1 ? 1 + .45 * Math.exp(-age * 6) * Math.sin(age * 14) : 1) : 1e-4;
-      set.solid.setMatrixAt(k, m4.compose(v3, q0, s3.setScalar(Math.max(pop, 1e-4)))); set.ghost.setMatrixAt(k, m4.compose(v3, q0, s3.setScalar(st === 1 ? 1 : 1e-4))); }
-    if (dirty) set.solid.instanceMatrix.needsUpdate = set.ghost.instanceMatrix.needsUpdate = true; }
-  ringList = ringList.filter(r => T - r[2] < 1 && T >= r[2]); R.rings.count = ringList.length;
+      // springs up from nothing with an overshoot, glowing white-hot and fading to its own colour
+      const pop = st ? (live ? 1 - Math.exp(-age * 7) * Math.cos(age * 13) : 1) : 1e-4;
+      set.solid.setMatrixAt(k, m4.compose(v3, q0, s3.setScalar(Math.max(pop, 1e-4)))); set.glow.setX(k, live ? Math.exp(-age * 3) : 0); }
+    if (dirty) set.solid.instanceMatrix.needsUpdate = set.glow.needsUpdate = true; }
+  ringList = ringList.filter(r => T - r[2] < 1 && T >= r[2]);  // POP s of glow, 1 s of ground ring R.rings.count = ringList.length;
   ringList.forEach((r, i) => { const a = T - r[2]; R.rings.setMatrixAt(i, m4.compose(v3.set(r[0], .03, r[1]), q0, s3.setScalar(.4 + a * 2.2))); R.rings.setColorAt(i, tmpC.setScalar(1 - a)); });
   if (ringList.length) { R.rings.instanceMatrix.needsUpdate = true; if (R.rings.instanceColor) R.rings.instanceColor.needsUpdate = true; }
   // rays to this frame's sightings
