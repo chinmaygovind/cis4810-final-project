@@ -3,7 +3,7 @@
 Run from the repo root:  python viz/make_data.py may12 may2 apr9
 Coordinates: x = east, z = -north (three.js, y up), metres, centred on the run; times in seconds from the run start.
 """
-import json, os, sys
+import json, os, subprocess, sys
 import numpy as np, torch
 sys.path.insert(0, '.'); sys.path.append('../driverless-perception/src')
 import gopro_map as G, rev11_map as R
@@ -13,10 +13,26 @@ RUNS = {  # stem, log day, chapters [(video t0, t1, log offset)] from gopro_map.
     'may12': ('02_5_12_Endurance_Run', '2026-05-12', [(95, 1305, 1778599210.1), (1305, 2880, 1778599233.2)], 3),
     'may2': ('03_5_2_Endurance_Testing_Owen', '2026-05-02', [(45, 1035, 1777737107.0)], 2),        # 360p upload: fewer frames per pass
     'apr9': ('04_4.9.26_0.75_endurance', '2026-04-09', [(135, 1335, 1775742027.8), (1335, 1935, 1775744714.9)], 3),
+    # 3/22 driver selection: portrait phone behind the driver (gopro_map.CROP), one chapter each, synced at corr 0.8-0.99
+    'mar22_jc': ('05_3.22.26_Driver_Selection_-_JC', '2026-03-22', [(2, 355, 1774190729.7)], 3),
+    'mar22_leshinskie': ('06_3.22.26_Driver_Selection_-_Leshinskie', '2026-03-22', [(2, 352, 1774191409.3)], 3),
+    'mar22_theo': ('07_3.22.26_Driver_Selection_-_Theo', '2026-03-22', [(2, 470, 1774189468.0)], 3),
+    'mar22_owen': ('08_3.22.26_Driver_Selection_-_Owen', '2026-03-22', [(2, 392, 1774188802.7)], 3),
 }   # last field: sightings a pass needs to count (a cone is confirmed once it is seen on 2 passes)
 PASSES = 2
 DET_FPS = 30                                                    # the detector runs on every frame of the 30 fps video
 r3 = lambda a, k=3: np.round(np.asarray(a, float), k).tolist()
+
+
+def steer(stem, log, offset, synced, t):
+    """Front wheel angles along the path (rad, + = right): read off the video where the wheels are in shot, else bicycle + Ackermann."""
+    sl, sr = G.steering(stem, log, offset, synced, t); return dict(sl=r3(sl, 3), sr=r3(sr, 3))
+
+
+def view(stem):
+    """Where the 640x352 detector image sits in the video frame (x, y, w, h as fractions) and the video's real content (x, w)."""
+    if stem in G.CROP: w, h, x, y = G.PORTRAIT; return dict(frame=[x / 1280, y / 720, w / 1280, h / 720], content=[x / 1280, w / 1280])
+    return dict(frame=[0, 8 / 360, 1, 352 / 360], content=[0, 1])
 
 
 def make(run, model):
@@ -25,7 +41,8 @@ def make(run, model):
     det = G.detect(model, stem, fps=DET_FPS); det = det[synced(det[:, 0])]   # every video frame
     cam, p0, _ = G.calibrate(stem, log, offset, det)
     cal = f'data/rev11/selfcal_{run}.npy'
-    if os.path.exists(cal): x = np.load(cal)
+    if stem in G.CROP: x = np.array([cam.fx, 0, cam.h, cam.pitch, 0])   # short runs: self-calibration shrinks the map (h -> 0.2-0.5 m), keep the horizon fit
+    elif os.path.exists(cal): x = np.load(cal)
     else:                                                      # fit on the first 60 % of the run, as for 5/12
         x0 = np.array([cam.fx, 0, cam.h, cam.pitch, 0]); tt = offset(det[:, 0]); cut = np.quantile(tt, 0.6)
         x, _ = G.self_calibrate(det, log, offset, x0, p0, lambda t: t < cut); np.save(cal, x)
@@ -47,9 +64,9 @@ def make(run, model):
     if not os.path.islink(link): os.symlink(os.path.abspath(f'{G.DIR}/{stem}.mp4'), link)
     out = dict(
         name=run, day=day, passes=PASSES, video=f'media/{stem}.mp4', chapters=[[a, b, o - T0] for a, b, o in spans],   # log t (run s) = video t + offset
-        camera=dict(f=x[0], k1=x[1], h=x[2], pitch=x[3], dx=x[4], W=G.W, H=G.H, crop_top=8),
+        camera=dict(f=x[0], k1=x[1], h=x[2], pitch=x[3], dx=x[4], W=G.W, H=G.H, **view(stem)),
         path=dict(t=r3(log['t'][m] - T0, 2), x=r3(X(log['e'][m]), 2), z=r3(Z(log['n'][m]), 2), yaw=r3(log['yaw'][m], 4),
-                  pitch=r3(log['pitch'][m] - p0, 4), v=r3(log['speed'][m], 2)),
+                  pitch=r3(log['pitch'][m] - p0, 4), v=r3(log['speed'][m], 2), **steer(stem, log, offset, synced, log['t'][m])),
         dets=dict(t=r3(dv[:, 0], 1), u=r3(dv[:, 1], 1), v=r3(dv[:, 2], 1), h=r3(dv[:, 3], 1), c=dv[:, 4].astype(int).tolist()),   # 10 fps for the video overlay
         sightings=dict(x=r3(X(w[::3, 0]), 2), z=r3(Z(w[::3, 1]), 2), c=w[::3, 2].astype(int).tolist(), t=r3(w[::3, 3] - T0, 2)),   # every 3rd: only the shimmer and rays use them
         tracks=dict(x=r3(X(tr[:, 0]), 2), z=r3(Z(tr[:, 1]), 2), c=tr[:, 2].astype(int).tolist(), t=r3(tr[:, 4] - T0, 2)),
@@ -62,7 +79,63 @@ def make(run, model):
           f'{os.path.getsize(f"viz/data/{run}.json") / 1e6:.1f} MB')
 
 
+SKIDPAD = {  # Ray-Ban Meta clips worn by the driver: log, steering log, clips (see rev11_meta.ipynb for how each is synced)
+    'jun9_skidpad': ('data/rev11/log_jun9_session1614.csv', R.STEER, R.CLIPS),
+    'jun11_skidpad': ('data/rev11/log_jun11.csv', 'data/rev11/steer_jun11.csv', ['IMG_0530', 'IMG_0534']),
+}
+
+
+def make_skidpad(run, model, max_range=6):
+    """The glasses runs in the same format. The camera moves with the driver's head, so the onboard view is only approximate;
+    sightings come from rev11_map (per-frame horizon fit + head yaw from the cockpit and the map), then the same
+    tracks -> cones_from_tracks as the GoPro runs, so cones confirm (and pop in) the same way."""
+    logf, steer_f, clips = SKIDPAD[run]
+    log = R.load_log(logf)
+    coarse = R.sync(log)[0] if run == 'jun9_skidpad' else R.joint_offset(clips, log, steer_f)[0]
+    # one video: the clips back to back (portrait, 480 wide, 30 fps); chapter k = clip k
+    concat = f'{R.VIDEOS}/{run}.mp4'; durs = [float(subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', R.video(c)])) for c in clips]
+    if not os.path.exists(concat) or os.path.getsize(concat) == 0:
+        fc = ';'.join(f'[{i}:v]fps=30,scale=480:640,setsar=1[v{i}]' for i in range(len(clips))) + ';' + ''.join(f'[v{i}]' for i in range(len(clips))) + f'concat=n={len(clips)}:v=1:a=0[v]'
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', *sum((['-i', R.video(c)] for c in clips), []), '-filter_complex', fc, '-map', '[v]', '-c:v', 'libx264', '-crf', '26', '-g', '30', '-movflags', '+faststart', concat], check=True)
+    W_all, dets, spans, frames, C0 = [], [], [], [], 0.0
+    for clip, dur in zip(clips, durs):
+        det_f = f'data/rev11/{clip}_det.npy'
+        if os.path.exists(det_f): det = np.load(det_f)
+        else: det, _ = R.detect_clip(model, clip); np.save(det_f, det)
+        (Wc, r0, r1), cam = R.crop(clip); Hc = max(map(int, subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', R.video(clip)]).decode().split(',')))
+        frames.append([0, r0 / Hc, 1, (r1 - r0) / Hc])                                # clips are 3:4 to within 1 %, all shown at 480x640
+        off, _ = R.steer_offset(clip, coarse, steer=steer_f); t0 = R.created(R.video(clip)) + off
+        g = R.ground(det, cam, max_range)
+        cy = R.cockpit_yaw(clip); dyaw = R.refine_head_yaw(g, t0, log, np.interp(g[:, 0], np.arange(len(cy)) / 30, cy))
+        w = R.to_world(g, t0, log, dyaw); t = t0 + g[:, 0]
+        moving = np.interp(t, log['t'], log['speed']) / 2.37 > 2                    # wheel speed reads 2.37 x m/s
+        W_all.append(np.c_[w, t, np.hypot(g[:, 1], g[:, 2]), np.ones(len(g))][moving])
+        dets.append(np.c_[det[:, 0] + C0, det[:, 1:]]); spans.append((C0, C0 + dur, t0 - C0)); C0 += dur
+    w = np.vstack(W_all); det = np.vstack(dets)
+    tr = G.tracks(w); tr = tr[tr[:, 5] >= 3]
+    cones = G.cones_from_tracks(tr, min_passes=PASSES, min_frames=3); tr = tr[np.argsort(tr[:, 4])]
+    T0 = min(o + a for a, _, o in spans) - 5; T1 = max(o + b for _, b, o in spans) + 5
+    m = (log['t'] >= T0) & (log['t'] <= T1)
+    e0, n0 = np.median(log['e'][m]), np.median(log['n'][m]); X = lambda e: e - e0; Z = lambda n: -(n - n0)
+    os.makedirs('viz/media', exist_ok=True); link = f'viz/media/{run}.mp4'
+    if not os.path.islink(link): os.symlink(os.path.abspath(concat), link)
+    out = dict(
+        name=run, day=run, kind='glasses', passes=PASSES, video=f'media/{run}.mp4', chapters=[[a, b, o - T0] for a, b, o in spans],
+        # head-worn: eye ~1 m up, ~0.9 m ahead of the rear axle (about 0.1 m behind the gps point); pitch is a typical head tilt
+        camera=dict(f=cam.fx, k1=0, h=1.0, pitch=0.25, dx=-0.1, mount_z=0.9, W=640, H=352, frame=np.mean(frames, 0).tolist(), content=[0, 1], aspect=3 / 4),
+        path=dict(t=r3(log['t'][m] - T0, 2), x=r3(X(log['e'][m]), 2), z=r3(Z(log['n'][m]), 2), yaw=r3(log['yaw'][m], 4),
+                  pitch=[0] * int(m.sum()), v=r3(log['speed'][m] / 2.37, 2), **steer(None, dict(log, speed=log['speed'] / 2.37), None, None, log['t'][m])),
+        dets=dict(t=r3(det[:, 0], 1), u=r3(det[:, 1], 1), v=r3(det[:, 2], 1), h=r3(det[:, 3], 1), c=det[:, 4].astype(int).tolist()),
+        sightings=dict(x=r3(X(w[:, 0]), 2), z=r3(Z(w[:, 1]), 2), c=w[:, 2].astype(int).tolist(), t=r3(w[:, 3] - T0, 2)),
+        tracks=dict(x=r3(X(tr[:, 0]), 2), z=r3(Z(tr[:, 1]), 2), c=tr[:, 2].astype(int).tolist(), t=r3(tr[:, 4] - T0, 2)),
+        cones=dict(x=r3(X(cones[:, 0]), 2), z=r3(Z(cones[:, 1]), 2), c=cones[:, 2].astype(int).tolist(), passes=cones[:, 3].astype(int).tolist(), share=r3(cones[:, 6], 2),
+                   first=r3(cones[:, 5] - T0, 2), conf=r3(cones[:, 4] - T0, 2)),
+    )
+    json.dump(out, open(f'viz/data/{run}.json', 'w'), separators=(',', ':'))
+    print(run, f'{len(w)} sightings, {len(tr)} pass-tracks, {len(cones)} cones', f'{os.path.getsize(f"viz/data/{run}.json") / 1e6:.1f} MB')
+
+
 if __name__ == '__main__':
     model = load_new(torch.device('cuda' if torch.cuda.is_available() else 'cpu'))
-    for run in sys.argv[1:] or RUNS: make(run, model)
+    for run in sys.argv[1:] or [*RUNS, *SKIDPAD]: (make_skidpad if run in SKIDPAD else make)(run, model)
     json.dump(sorted(f[:-5] for f in os.listdir('viz/data') if f.endswith('.json') and f != 'runs.json'), open('viz/data/runs.json', 'w'))

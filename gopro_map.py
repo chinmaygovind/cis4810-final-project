@@ -17,6 +17,10 @@ VIDEOS = {  # file stem -> log day (from the video titles)
     '05_3.22.26_Driver_Selection_-_JC': '2026-03-22', '01_First_Person_POV_Accel_Run': None, '06_3.22.26_Driver_Selection_-_Leshinskie': '2026-03-22',
     '07_3.22.26_Driver_Selection_-_Theo': '2026-03-22', '08_3.22.26_Driver_Selection_-_Owen': '2026-03-22'}
 FPS, W, H = 10, 640, 352           # frames go 1280x720 -> 640x360 -> top 8 rows dropped -> 640x352 (no squash)
+# the 3/22 driver-selection uploads are a portrait phone video pillarboxed in 16:9 (content x 437-842 of 1280): the phone sits behind
+# the driver looking forward, so the detector sees the band from just above the horizon to the cockpit rim, upscaled x1.58
+PORTRAIT = (406, 223, 437, 300)    # crop w, h, x, y in 1280x720 source pixels
+CROP = {s: 'scale=1280:720,crop=%d:%d:%d:%d,scale=640:352' % PORTRAIT for s in VIDEOS if '3.22.26' in s}
 
 
 def video(stem): return f'{DIR}/{stem}.mp4'
@@ -56,7 +60,7 @@ def fetch_day(day, password=None):
 def frames(stem, fps=FPS, gray=False):
     """Yield (t_video, frame) at fps: 640x352 rgb, or 640x352 gray."""
     fmt, ch = ('gray', 1) if gray else ('rgb24', 3)
-    p = subprocess.Popen(['ffmpeg', '-v', 'error', '-i', video(stem), '-vf', f'fps={fps},scale=640:360,crop=640:352:0:8', '-pix_fmt', fmt,
+    p = subprocess.Popen(['ffmpeg', '-v', 'error', '-i', video(stem), '-vf', f'fps={fps},' + CROP.get(stem, 'scale=640:360,crop=640:352:0:8'), '-pix_fmt', fmt,
                           '-f', 'rawvideo', '-'], stdout=subprocess.PIPE)
     k, n = 0, W * H * ch
     while len(buf := p.stdout.read(n)) == n:
@@ -103,7 +107,51 @@ def sync(stem, log, win=60, step=30):
     return np.array(out)
 
 
+WHEELBASE, TRACK = 1.53, 1.17                         # metres, measured off the REV11 CAD
+WHEELS_IN_SHOT = {'02_5_12_Endurance_Run', '04_4.9.26_0.75_endurance'}   # both front wheels in the bottom corners all video (03's mount moves)
+
+
+def ackermann(delta):
+    """Bicycle-model steer angle (+ = right) -> (left wheel, right wheel) angles with ideal Ackermann: the inside wheel turns more."""
+    k = np.tan(delta) * TRACK / (2 * WHEELBASE)
+    return np.arctan(np.tan(delta) / (1 + k)), np.arctan(np.tan(delta) / (1 - k))
+
+
+def wheel_crops(stem):
+    """10 fps 24x18 grey thumbnails of the two front wheels (bottom corners of the GoPro frame), cached: (frames, 2 * 432)."""
+    out = f'data/rev11/{stem}_wheelcrops.npy'
+    if os.path.exists(out): return np.load(out)
+    res = [np.r_[cv2.resize(g[262:352, 120:235], (24, 18), interpolation=cv2.INTER_AREA).ravel(),
+                 cv2.resize(g[262:352, 370:470], (24, 18), interpolation=cv2.INTER_AREA).ravel()] for _, g in frames(stem, gray=True)]
+    res = np.array(res, np.uint8); np.save(out, res); return res
+
+
+def steering(stem, log, offset, synced, t_out):
+    """Front wheel angles (left, right; rad, + = right) at log times t_out. The car's steering sensor is dead in these logs, so:
+    target = Ackermann angles of the bicycle model atan(wheelbase * yaw rate / speed); where the GoPro sees the wheels, a ridge
+    regression from the two wheels' thumbnails to each wheel's own target reads the angle off the video (held-out r 0.94 on 5/12;
+    a road-only patch of the same size scores 0.08, so it is the wheels it reads). Elsewhere the target itself is used."""
+    from scipy.ndimage import median_filter
+    def target(t):
+        yr = np.interp(t, log['t'], np.gradient(log['yaw'], log['t'])); v = np.interp(t, log['t'], log['speed'])
+        d = np.where(v > 1.5, np.arctan(WHEELBASE * yr / np.maximum(v, 0.1)), 0)
+        return np.clip(median_filter(d, 5), -0.45, 0.45), v
+    d_out = ackermann(target(t_out)[0])
+    if stem not in WHEELS_IN_SHOT: return d_out
+    X = wheel_crops(stem).astype(np.float32); tv = np.arange(len(X)) / FPS; ok = synced(tv); t = offset(tv)
+    d, v = target(np.where(ok, t, log['t'][0])); good = ok & (v > 4) & (np.abs(d) < 0.45)
+    out = []
+    A = (X - X[good].mean(0)) / (X[good].std(0) + 1)                                # both wheels' pixels inform each angle (r 0.94 / 0.86 held out on 5/12 / 4/9)
+    for side, tgt in enumerate(ackermann(d)):
+        w = np.linalg.solve(A[good].T @ A[good] + 300 * np.eye(A.shape[1]), A[good].T @ tgt[good])
+        p = median_filter(np.clip(A @ w, -0.5, 0.5), 3)
+        seen = ok & (v > 1.5)                                                         # moving (the fit never saw a parked car)
+        out.append(np.where(np.interp(t_out, t[seen], np.ones(seen.sum()), left=0, right=0) > 0, np.interp(t_out, t[seen], p[seen]), d_out[side]))
+    return tuple(out)
+
+
 CAR = (0.28 * W, 0.70 * W, 0.62 * H)                 # the car's own nose / roll hoop: x range and top row of the bottom-centre block
+CARS = {s: (-1, 0.86 * W, 0.48 * H) for s in CROP}    # portrait phone: the cockpit fills the bottom-left
 
 
 @torch.no_grad()
@@ -112,12 +160,12 @@ def detect(model, stem, thresh=0.4, fps=FPS):
     Boxes on the car's body are dropped."""
     out = f'data/rev11/{stem}_det.npy' if fps == FPS else f'data/rev11/{stem}_det{fps}.npy'
     if os.path.exists(out): return np.load(out)
-    dev, res = next(model.parameters()).device, []
+    dev, res, car = next(model.parameters()).device, [], CARS.get(stem, CAR)
     for t, im in frames(stem, fps=fps):
         d = decode(*model(torch.tensor(im, dtype=torch.float32, device=dev).permute(2, 0, 1)[None]), thresh=thresh)[0].cpu().numpy()
         for x0, y0, x1, y1, s, c in d:
             u = (x0 + x1) / 2
-            if CAR[0] < u < CAR[1] and y1 > CAR[2]: continue
+            if car[0] < u < car[1] and y1 > car[2]: continue
             res.append((t, u, y1, y1 - y0, c, s))
     res = np.array(res).reshape(-1, 6); np.save(out, res); return res
 

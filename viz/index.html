@@ -17,6 +17,10 @@
   #brand h1 b { color:var(--red); }
   #brand p { margin:3px 0 10px; color:var(--mute); font-size:12px; }
   .pills { display:flex; gap:6px; flex-wrap:wrap; }
+  #runs { appearance:none; -webkit-appearance:none; width:100%; min-width:230px; border:1px solid var(--line); border-radius:10px; padding:8px 32px 8px 11px; font:500 13px Inter, sans-serif; color:var(--text); cursor:pointer;
+    background:rgba(255,255,255,.05) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23aab' stroke-width='1.5'/%3E%3C/svg%3E") no-repeat right 12px center; }
+  #runs:hover { background-color:rgba(255,255,255,.1); }
+  #runs option, #runs optgroup { background:#141922; color:#e8ecf3; }
   .pill { border:1px solid var(--line); background:rgba(255,255,255,.04); color:var(--text); padding:6px 11px; border-radius:999px; font:500 12px Inter, sans-serif; cursor:pointer; transition:background .15s, color .15s; }
   .pill:hover { background:rgba(255,255,255,.1); }
   .pill.on { background:var(--text); color:#0b0e14; border-color:var(--text); }
@@ -29,7 +33,7 @@
   .dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:6px; vertical-align:middle; }
   #video { position:fixed; right:18px; bottom:96px; width:min(420px, 38vw); padding:8px; }
   #video .wrap { position:relative; border-radius:9px; overflow:hidden; background:#000; aspect-ratio:16/9; }
-  #video video, #video canvas { position:absolute; inset:0; width:100%; height:100%; }
+  #video video, #video canvas { position:absolute; top:0; left:0; width:100%; height:100%; }
   #video .cap { display:flex; justify-content:space-between; color:var(--mute); font-size:11px; padding:6px 4px 0; letter-spacing:.04em; }
   #video .live { color:#ff5a5f; font-weight:600; }
   #timeline { position:fixed; left:18px; right:18px; bottom:18px; padding:12px 16px; display:flex; gap:14px; align-items:center; }
@@ -56,7 +60,7 @@
 <body>
 <div id="view"></div>
 <div id="boot"><div class="box"><h2>REV11 · Cone Mapping</h2><div class="pb"><div id="pb"></div></div><p id="bootMsg">Loading the car…</p></div></div>
-<div id="brand" class="glass"><h1>REV<b>11</b> · Cone Mapping</h1><p>GoPro + ResNet cone detector + car log, rebuilt in 3D</p><div class="pills" id="runs"></div></div>
+<div id="brand" class="glass"><h1>REV<b>11</b> · Cone Mapping</h1><p id="sub">GoPro + ResNet cone detector + car log, rebuilt in 3D</p><select id="runs" aria-label="Run"></select></div>
 <div id="stats" class="glass">
   <div class="stat"><div class="k">Speed</div><div class="v" id="sSpeed">0<small>km/h</small></div></div>
   <div class="stat"><div class="k">In view</div><div class="v" id="sView">0</div></div>
@@ -86,7 +90,11 @@ import { toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
 const $ = id => document.getElementById(id);
 const HEX = [0x2f7cf6, 0xf5c518, 0xff7a1a], STRIPE = [0xffffff, 0x151515, 0xffffff];
 const COLS = HEX.map(h => new THREE.Color(h)), CSS = HEX.map(h => '#' + h.toString(16).padStart(6, '0'));
-const NAMES = { may12: '5/12 endurance', may2: '5/2 endurance', apr9: '4/9 endurance' };
+const NAMES = { may12: '5/12 endurance', may2: '5/2 endurance', apr9: '4/9 endurance', mar22_jc: '3/22 driver selection · JC', mar22_leshinskie: '3/22 driver selection · Leshinskie',
+  mar22_theo: '3/22 driver selection · Theo', mar22_owen: '3/22 driver selection · Owen', jun9_skidpad: '6/9 skidpad', jun11_skidpad: '6/11 skidpad' };
+const ORDER = ['may12', 'may2', 'apr9', 'mar22_jc', 'mar22_leshinskie', 'mar22_theo', 'mar22_owen', 'jun9_skidpad', 'jun11_skidpad'];
+const GROUPS = [['Endurance · GoPro', n => !/^mar22|skidpad/.test(n)], ['Driver selection · phone', n => /^mar22/.test(n)], ['Skidpad · Ray-Ban Meta glasses', n => /skidpad/.test(n)]];
+const SUBS = { gopro: 'GoPro + ResNet cone detector + car log, rebuilt in 3D', glasses: "Driver's Ray-Ban Meta glasses + cone detector + car log, rebuilt in 3D" };
 
 // ---------- renderer + scene (no post-processing, no shadow maps: the glow and shadow are baked into cheap materials) ----------
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
@@ -118,7 +126,7 @@ const boot = (p, msg) => { $('pb').style.width = (p * 100).toFixed(0) + '%'; if 
 const loader = new GLTFLoader(); loader.setMeshoptDecoder(MeshoptDecoder);
 const car = new THREE.Group(), body = new THREE.Group(); car.add(body); scene.add(car);
 let carModel = null, carCZ = 0, wheelSpin = 0, lastT = null;
-const WHEELS = [[.584, -.051], [-.584, -.051], [.588, 1.4795], [-.588, 1.4795]], WHEEL_Y = .159, WHEEL_R = .205, WHEELBASE = 1.53;   // measured off the CAD (Hoosier 16 in tyre)
+const WHEELS = [[.584, -.051], [-.584, -.051], [.588, 1.4795], [-.588, 1.4795]], WHEEL_Y = .159, WHEEL_R = .205;   // measured off the CAD (Hoosier 16 in tyre); +x = left
 const QS = new URLSearchParams(location.search), GOPRO_Z = +(QS.get('camz') ?? 0);   // gopro position along the car, metres from the rear axle (CAD frame)
 const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: radial('255,70,70', '255,40,40', 1), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending })); halo.position.set(0, 1, 0); car.add(halo);
 { const g = (await loader.loadAsync('assets/rev11_light.glb', e => e.total && boot(.8 * e.loaded / e.total, 'Loading the REV11…'))).scene;
@@ -128,7 +136,7 @@ const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: radial('255,70,70'
   const wc = new THREE.Box3().setFromObject(wheel, true).getCenter(new THREE.Vector3()); wheel.position.sub(wc);
   window.__wheels = WHEELS.map(([x, z]) => { const steer = new THREE.Group(), spin = new THREE.Group(), w = wheel.clone();
     if (Math.sign(x) !== Math.sign(wc.x)) w.scale.x = -1, w.position.x *= -1;
-    steer.position.set(x, WHEEL_Y, z); steer.add(spin); spin.add(w); g.add(steer); return { steer, spin, front: z > 1 }; });
+    steer.position.set(x, WHEEL_Y, z); steer.add(spin); spin.add(w); g.add(steer); return { steer, spin, front: z > 1, left: x > 0 }; });
   const bb = new THREE.Box3().setFromObject(g, true), c = bb.getCenter(new THREE.Vector3());   // precise: quantised meshes' rotated boxes overshoot by 0.4 m
   g.position.set(-c.x, -bb.min.y, 0); body.add(g); carModel = g; carCZ = c.z;   // +z = nose; z = 0 is the rear axle
   const shadow = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 3.9), new THREE.MeshBasicMaterial({ map: radial('0,0,0', '0,0,0', .75), transparent: true, depthWrite: false }));
@@ -156,7 +164,7 @@ const vid = $('vid'), ov = $('ov'), octx = ov.getContext('2d');
 const lowerBound = (a, x) => { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >> 1; if (a[m] < x) lo = m + 1; else hi = m; } return lo; };
 const pose = t => { const P = R.path, i = Math.min(Math.max(lowerBound(P.t, t), 1), P.t.length - 1), a = P.t[i - 1], b = P.t[i];
   const u = b > a ? Math.min(Math.max((t - a) / (b - a), 0), 1) : 0, L = k => P[k][i - 1] + (P[k][i] - P[k][i - 1]) * u;
-  return { x: L('x'), z: L('z'), yaw: L('yaw'), pitch: L('pitch'), v: L('v') }; };
+  return { x: L('x'), z: L('z'), yaw: L('yaw'), pitch: L('pitch'), v: L('v'), sl: P.sl ? L('sl') : 0, sr: P.sr ? L('sr') : 0 }; };
 const videoTime = t => { for (const [a, b, o] of R.chapters) if (t - o >= a && t - o < b) return t - o; return null; };
 const TRAIL = 160;   // points (10 Hz -> 16 s)
 
@@ -235,11 +243,16 @@ async function loadRun(name) {
   // camera presets for this run
   let x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9; for (let i = 0; i < P.x.length; i += 5) { x0 = Math.min(x0, P.x[i]); x1 = Math.max(x1, P.x[i]); z0 = Math.min(z0, P.z[i]); z1 = Math.max(z1, P.z[i]); }
   R.center = new THREE.Vector3((x0 + x1) / 2, 0, (z0 + z1) / 2); R.size = Math.max(x1 - x0, z1 - z0);
+  // the video panel shows only the real picture: crop pillarboxed uploads to their content, size the box to its aspect
+  { const [cx, cw] = R.camera.content || [0, 1], asp = R.camera.aspect || cw * 16 / 9; R.camera.content = [cx, cw]; R.camera.frame ||= [0, 8 / 360, 1, 352 / 360];
+    vid.style.width = 100 / cw + '%'; vid.style.left = -100 * cx / cw + '%'; $('video').querySelector('.wrap').style.aspectRatio = asp;
+    $('video').style.width = asp < 1 ? `min(${Math.round(400 * asp) + 16}px, 30vw)` : ''; $('video').querySelector('.cap span').textContent = R.kind === 'glasses' ? "DRIVER'S GLASSES" : asp < 1 ? 'PHONE · DETECTIONS' : 'GOPRO · LIVE DETECTIONS';
+    resizeOverlay(); }
   vid.src = R.video; vid.load();
-  carModel.position.z = R.camera.dx - GOPRO_Z; window.__shadow.position.z = R.camera.dx - GOPRO_Z + carCZ; halo.position.z = R.camera.dx - GOPRO_Z + carCZ;
+  carModel.position.z = R.camera.dx - (R.camera.mount_z ?? GOPRO_Z); window.__shadow.position.z = carModel.position.z + carCZ; halo.position.z = carModel.position.z + carCZ;
   setMode(mode); resizeOverlay();
   $('boot').style.opacity = 0; setTimeout(() => $('boot').style.display = 'none', 600);
-  for (const b of $('runs').children) b.classList.toggle('on', b.dataset.run === name);
+  $('runs').value = name; $('sub').textContent = SUBS[R.kind || 'gopro'];
 }
 
 // ---------- per frame ----------
@@ -249,11 +262,10 @@ function update(dt) {
   if (playing) { T += dt * rate; if (T >= R.t1) { T = R.t1; playing = false; $('play').textContent = '▶'; } }
   const p = pose(T);
   car.position.set(p.x, 0, p.z); car.rotation.y = Math.PI - p.yaw; body.rotation.x = -p.pitch;   // yaw is cw from north; model +z is the nose
-  // wheels roll at the gps speed; the front ones steer to the bicycle-model angle atan(wheelbase * yaw rate / speed)
-  // (the logged steering sensor reads a constant on these days, so the angle comes from how the car actually turned)
+  // wheels roll at the gps speed; each front wheel steers to its own angle (path.sl / path.sr, + = right): read off the GoPro
+  // video where the wheels are in shot, else the bicycle model with Ackermann (see gopro_map.steering)
   if (window.__wheels) { const dT = lastT === null ? 0 : THREE.MathUtils.clamp(T - lastT, -.2, .2); lastT = T; wheelSpin += p.v * dT / WHEEL_R;
-    const yr = (pose(T + .25).yaw - pose(T - .25).yaw) / .5, delta = p.v > 1.5 ? THREE.MathUtils.clamp(Math.atan(WHEELBASE * yr / p.v), -.45, .45) : 0;
-    for (const w of window.__wheels) { w.spin.rotation.x = wheelSpin; if (w.front) w.steer.rotation.y = -delta; } }
+    for (const w of window.__wheels) { w.spin.rotation.x = wheelSpin; if (w.front) w.steer.rotation.y = -(w.left ? p.sl : p.sr); } }
   R.sightMat.uniforms.uT.value = T; R.beaconMat.uniforms.uT.value = T; R.trackMat.uniforms.uT.value = T;
   { const d = camera.position.distanceTo(car.position); halo.scale.setScalar(Math.max(2.5, d * .05)); halo.material.opacity = THREE.MathUtils.smoothstep(d, 15, 60); }
   // trail
@@ -301,9 +313,11 @@ addEventListener('resize', resizeOverlay);
 function drawBoxes() {
   const tv = videoTime(T), fr = tv == null ? -2 : Math.round(tv * 10); if (fr === lastFrame) return; lastFrame = fr;
   const w = ov.width, h = ov.height; octx.clearRect(0, 0, w, h); if (tv == null) return;
-  const D = R.dets, a = lowerBound(D.t, fr / 10 - .049), b = lowerBound(D.t, fr / 10 + .049), sx = w / 640, sy = h / 360;
+  // detector pixels (640x352) -> where that image sits in the video frame -> the visible content box
+  const D = R.dets, a = lowerBound(D.t, fr / 10 - .049), b = lowerBound(D.t, fr / 10 + .049), [fx, fy, fw, fh] = R.camera.frame, [cx, cw] = R.camera.content;
+  const X = u => (fx + u / 640 * fw - cx) / cw * w, Y = v => (fy + v / 352 * fh) * h, k = fw / 640 / cw * w;
   octx.lineWidth = 2 * devicePixelRatio;
-  for (let i = a; i < b; i++) { const hh = D.h[i], u = D.u[i], v = D.v[i] + R.camera.crop_top; octx.strokeStyle = CSS[D.c[i]]; octx.strokeRect((u - .36 * hh) * sx, (v - hh) * sy, .72 * hh * sx, hh * sy); }
+  for (let i = a; i < b; i++) { const hh = D.h[i], u = D.u[i], v = D.v[i]; octx.strokeStyle = CSS[D.c[i]]; octx.strokeRect(X(u) - .36 * hh * k, Y(v - hh), .72 * hh * k, Y(v) - Y(v - hh)); }
 }
 let sYaw = null;
 function moveCamera(p, dt) {
@@ -340,7 +354,10 @@ addEventListener('keydown', e => {
   if (e.code === 'ArrowRight' || e.code === 'ArrowLeft') { T = Math.min(R.t1, Math.max(R.t0, T + (e.code === 'ArrowRight' ? 10 : -10))); for (const s of R.coneSets) s.state.fill(-1); }
   if (e.code === 'KeyV') $('video').style.display = $('video').style.display === 'none' ? '' : 'none'; });
 const runs = await fetch('data/runs.json').then(r => r.json()).catch(() => ['may12']);
-for (const name of runs) { const b = document.createElement('button'); b.className = 'pill'; b.textContent = NAMES[name] || name; b.dataset.run = name; b.onclick = () => loadRun(name); $('runs').appendChild(b); }
+for (const [label, test] of GROUPS) { const g = document.createElement('optgroup'); g.label = label;
+  for (const name of runs.filter(test).sort((a, b) => (ORDER.indexOf(a) + 1 || 99) - (ORDER.indexOf(b) + 1 || 99))) { const o = document.createElement('option'); o.value = name; o.textContent = NAMES[name] || name; g.appendChild(o); }
+  if (g.children.length) $('runs').appendChild(g); }
+$('runs').onchange = e => { loadRun(e.target.value); e.target.blur(); };
 await loadRun(runs.includes('may12') ? 'may12' : runs[0]);
 T = R.t0 + 30; togglePlay();
 window.__viz = { renderer, camera, car, body, get model() { return carModel; }, get R() { return R; }, setMode, seek: t => { T = R.t0 + t; playing = false; $('play').textContent = '▶'; }, frame: dt => { update(dt); renderer.render(scene, camera); } };   // for profiling from the console
