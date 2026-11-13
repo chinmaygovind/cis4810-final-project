@@ -117,11 +117,18 @@ addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; cam
 const boot = (p, msg) => { $('pb').style.width = (p * 100).toFixed(0) + '%'; if (msg) $('bootMsg').textContent = msg; };
 const loader = new GLTFLoader(); loader.setMeshoptDecoder(MeshoptDecoder);
 const car = new THREE.Group(), body = new THREE.Group(); car.add(body); scene.add(car);
-let carModel = null, carCZ = 0;
+let carModel = null, carCZ = 0, wheelSpin = 0, lastT = null;
+const WHEELS = [[.584, -.051], [-.584, -.051], [.588, 1.4795], [-.588, 1.4795]], WHEEL_Y = .159, WHEEL_R = .205, WHEELBASE = 1.53;   // measured off the CAD (Hoosier 16 in tyre)
 const QS = new URLSearchParams(location.search), GOPRO_Z = +(QS.get('camz') ?? 0);   // gopro position along the car, metres from the rear axle (CAD frame)
 const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: radial('255,70,70', '255,40,40', 1), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending })); halo.position.set(0, 1, 0); car.add(halo);
 { const g = (await loader.loadAsync('assets/rev11_light.glb', e => e.total && boot(.8 * e.loaded / e.total, 'Loading the REV11…'))).scene;
-  g.traverse(o => { if (!o.isMesh) return; if (!o.geometry.attributes.normal) o.geometry = toCreasedNormals(o.geometry, THREE.MathUtils.degToRad(35)); o.material.side = THREE.DoubleSide; });
+  const wheel = (await loader.loadAsync('assets/rev11_wheel.glb')).scene;
+  for (const m of [g, wheel]) m.traverse(o => { if (!o.isMesh) return; if (!o.geometry.attributes.normal) o.geometry = toCreasedNormals(o.geometry, THREE.MathUtils.degToRad(35)); o.material.side = THREE.DoubleSide; });
+  // the 4 wheels (CAD frame: +x = left, +z = nose): each is steer group (front only) > spin group > the wheel, centred and mirrored to its side
+  const wc = new THREE.Box3().setFromObject(wheel, true).getCenter(new THREE.Vector3()); wheel.position.sub(wc);
+  window.__wheels = WHEELS.map(([x, z]) => { const steer = new THREE.Group(), spin = new THREE.Group(), w = wheel.clone();
+    if (Math.sign(x) !== Math.sign(wc.x)) w.scale.x = -1, w.position.x *= -1;
+    steer.position.set(x, WHEEL_Y, z); steer.add(spin); spin.add(w); g.add(steer); return { steer, spin, front: z > 1 }; });
   const bb = new THREE.Box3().setFromObject(g, true), c = bb.getCenter(new THREE.Vector3());   // precise: quantised meshes' rotated boxes overshoot by 0.4 m
   g.position.set(-c.x, -bb.min.y, 0); body.add(g); carModel = g; carCZ = c.z;   // +z = nose; z = 0 is the rear axle
   const shadow = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 3.9), new THREE.MeshBasicMaterial({ map: radial('0,0,0', '0,0,0', .75), transparent: true, depthWrite: false }));
@@ -242,6 +249,11 @@ function update(dt) {
   if (playing) { T += dt * rate; if (T >= R.t1) { T = R.t1; playing = false; $('play').textContent = '▶'; } }
   const p = pose(T);
   car.position.set(p.x, 0, p.z); car.rotation.y = Math.PI - p.yaw; body.rotation.x = -p.pitch;   // yaw is cw from north; model +z is the nose
+  // wheels roll at the gps speed; the front ones steer to the bicycle-model angle atan(wheelbase * yaw rate / speed)
+  // (the logged steering sensor reads a constant on these days, so the angle comes from how the car actually turned)
+  if (window.__wheels) { const dT = lastT === null ? 0 : THREE.MathUtils.clamp(T - lastT, -.2, .2); lastT = T; wheelSpin += p.v * dT / WHEEL_R;
+    const yr = (pose(T + .25).yaw - pose(T - .25).yaw) / .5, delta = p.v > 1.5 ? THREE.MathUtils.clamp(Math.atan(WHEELBASE * yr / p.v), -.45, .45) : 0;
+    for (const w of window.__wheels) { w.spin.rotation.x = wheelSpin; if (w.front) w.steer.rotation.y = -delta; } }
   R.sightMat.uniforms.uT.value = T; R.beaconMat.uniforms.uT.value = T; R.trackMat.uniforms.uT.value = T;
   { const d = camera.position.distanceTo(car.position); halo.scale.setScalar(Math.max(2.5, d * .05)); halo.material.opacity = THREE.MathUtils.smoothstep(d, 15, 60); }
   // trail

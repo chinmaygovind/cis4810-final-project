@@ -2,7 +2,8 @@
 // CAD parts are split along every hard edge, so meshopt can't simplify them as-is: drop normals, weld by position,
 // cull parts too small to see from a chase camera, join by material, simplify hard, quantise. Normals are rebuilt in the
 // viewer with a crease angle, which keeps the hard CAD edges crisp.
-// node viz/tools/lighten.mjs viz/assets/rev11_baked.glb viz/assets/rev11_light.glb [ratio=0.06] [minSize=0.03]
+// cd viz && node tools/lighten.mjs assets/rev11_baked.glb assets/rev11_light.glb 0.12 0.04 0.006
+//    and  WHEEL=1 node tools/lighten.mjs assets/rev11_baked.glb assets/rev11_wheel.glb 0.12 0.005 0.002
 import { NodeIO } from '@gltf-transform/core';
 import { ALL_EXTENSIONS } from '@gltf-transform/extensions';
 import { weld, simplify, join, flatten, dedup, prune, meshopt, getBounds } from '@gltf-transform/functions';
@@ -18,8 +19,12 @@ console.log('before', tris());
 
 // 1. cull nodes whose world bounding box is smaller than minSize (bolts, clips, connectors, wiring): invisible while driving,
 //    and whole assemblies hidden inside the bodywork (the accumulator and its cell substacks are 3.2M of the 7.8M triangles)
-const HIDDEN = /^(Accumulator Top for Top Assy|REV11 Substacks)$|REV11 DAQDASH/;   // + the dash circuit board, sealed in its shell
-const hiddenAbove = n => { for (let x = n; x; x = x.listParents().find(q => q.propertyType === 'Node')) if (HIDDEN.test(x.getName())) return true; return false; };
+// the wheels come out as their own model so the viewer can spin and steer them: WHEEL=1 keeps only the first wheel, else they are dropped
+const WHEEL = /^WheelAssy$/, ONE_WHEEL = !!process.env.WHEEL;
+const HIDDEN = /^(Accumulator Top for Top Assy|REV11 Substacks|WheelAssy)$|REV11 DAQDASH/;   // + the dash circuit board, sealed in its shell
+const above = (n, re) => { for (let x = n; x; x = x.listParents().find(q => q.propertyType === 'Node')) if (re.test(x.getName())) return x; return null; };
+const firstWheel = doc.getRoot().listNodes().find(n => WHEEL.test(n.getName()) && n.listChildren().length);   // (some WheelAssy nodes are empty)
+const hiddenAbove = ONE_WHEEL ? n => above(n, WHEEL) !== firstWheel : n => !!above(n, HIDDEN);
 let culled = 0;
 for (const node of doc.getRoot().listNodes()) {
   if (!node.getMesh()) continue;
