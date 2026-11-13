@@ -144,9 +144,13 @@ def detect_clip(model, clip, thresh=0.4):
     return np.array(out).reshape(-1, 6), cam
 
 
-def ground(det, cam, max_range=15):
-    """Per frame: fit horizon (pitch + height) from its cones when it has >= 3, else borrow the nearest fitted frame within 1 s.
-    Returns rows [t_video, fwd, left, colour] in the camera's ground frame."""
+CONE_H = 0.325                                     # FSAE small cone height, m
+
+
+def ground(det, cam, max_range=15, by_size=True):
+    """Per frame: fit horizon (pitch + height) from its cones when it has >= 3, else borrow the nearest fitted frame within 1 s,
+    else (by_size) range each cone from its own size alone: distance = focal * 0.325 m / box height (loose: ~15 % median off
+    the horizon-fit range), bearing from its column. Returns rows [t_video, fwd, left, colour] in the camera's ground frame."""
     ts = np.unique(det[:, 0]); fit = {}
     for t in ts:
         d = det[det[:, 0] == t]
@@ -155,9 +159,13 @@ def ground(det, cam, max_range=15):
             if 0.5 < h < 1.6: fit[t] = (v_h, h)            # driver's eye height in an FSAE car is ~1 m
     ft = np.array(sorted(fit)); out = []
     for t in ts:
-        if not len(ft): break
-        near = ft[np.abs(ft - t).argmin()]
-        if abs(near - t) > 1: continue
+        near = ft[np.abs(ft - t).argmin()] if len(ft) else None
+        if near is None or abs(near - t) > 1:
+            if not by_size: continue
+            d = det[det[:, 0] == t]; r = cam.fy * CONE_H / d[:, 3]; a = np.arctan((d[:, 1] - cam.cx) / cam.fx)
+            ok = r < max_range
+            out += [(t, ri * np.cos(ai), -ri * np.sin(ai), col) for ri, ai, col in zip(r[ok], a[ok], d[ok, 4])]
+            continue
         v_h, h = fit[near]
         c = replace(cam, h=h, pitch=np.arctan((cam.cy - v_h) / cam.fy))
         d = det[det[:, 0] == t]
