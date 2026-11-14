@@ -20,9 +20,16 @@ RUNS = {  # stem, log day, chapters [(video t0, t1, log offset)] from gopro_map.
     'mar22_theo': ('07_3.22.26_Driver_Selection_-_Theo', '2026-03-22', [(2, 470, 1774189468.0)], 3),
     'mar22_owen': ('08_3.22.26_Driver_Selection_-_Owen', '2026-03-22', [(2, 392, 1774188802.7)], 3),
 }   # last field: sightings a pass needs to count (a cone is confirmed once it is seen on 2 passes)
+LOC_GAIN = 0.01                                                 # GPS correction from the cones (live.LiveMapper.localize): 5/12 pass agreement 0.48 -> 0.29 m
 PASSES = 1                                                      # cones confirm on the first approach (live.LiveMapper)
 DET_FPS = 30                                                    # the detector runs on every frame of the 30 fps video
 r3 = lambda a, k=3: np.round(np.asarray(a, float), k).tolist()
+
+
+def corrected(log, L):
+    """The log with the mapper's running GPS correction added to east / north (unchanged where it never ran)."""
+    if not L.corr_log: return log
+    c = np.array(L.corr_log); return dict(log, e=log['e'] + np.interp(log['t'], c[:, 0], c[:, 1]), n=log['n'] + np.interp(log['t'], c[:, 0], c[:, 2]))
 
 
 def overlay(det, hold=0):
@@ -58,9 +65,11 @@ def make(run, model):
         x, _ = G.self_calibrate(det, log, offset, x0, p0, lambda t: t < cut); np.save(cal, x)
     w = G.place(det, log, offset, x, p0)
     MIN_FRAMES *= DET_FPS // 10                                     # the per-pass minimum was set for 10 fps
+    # the live mapper: localizes against the cones it has mapped (GPS correction), confirms cones on the first approach
+    L, w = map_sightings(w, mapper=True, min_frames=MIN_FRAMES, loc_gain=LOC_GAIN); cones = L.confirmed()
+    log = corrected(log, L)                                             # the car where the cones say it is
     tr = G.tracks(w); tr = tr[tr[:, 5] >= MIN_FRAMES]                 # one estimate per cone per pass (the dots)
     tr = tr[np.argsort(tr[:, 4])]                                       # by the time the pass ended (the viewer counts with a binary search)
-    cones = map_sightings(w, min_frames=MIN_FRAMES)                     # the live mapper: confirmed on the first approach, ~10 m ahead
     first = conf = cones[:, 4]
     # car path in the synced chapters, 10 Hz
     T0 = min(offset(np.array([a + 1e-3]))[0] for a, _, _ in spans)

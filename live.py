@@ -16,11 +16,16 @@ from cone_det import ConeDet, decode, IN_H, IN_W
 
 
 class LiveMapper:
-    def __init__(self, model, camera, min_frames=9, gate=1.5, idle=0.6, assoc=1.5, merge=1.0, max_range=15.0, car_mask=(179, 448, 218)):
+    def __init__(self, model, camera, min_frames=9, gate=1.5, idle=0.6, assoc=1.5, merge=1.0, max_range=15.0, car_mask=(179, 448, 218),
+                 loc_gain=0.01, loc_range=8.0, loc_max=3.0):
         """camera = (focal px, k1 radial distortion, height m, pitch rad, camera metres ahead of the gps point), for 640x352 frames.
         car_mask = (u0, u1, v_top): boxes whose foot lands on the car's own bodywork are ignored.
         assoc: a new pass joins the nearest cone within this (its first estimate is from ~10 m away, often 1-2 m off);
-        merge: two cones closer than this become one (FSAE cones never are)."""
+        merge: two cones closer than this become one (FSAE cones never are).
+        loc_gain: localization, a running correction to the GPS position pulled each frame toward where the established cones
+        (seen on >= 2 passes) say the car is, using sightings within loc_range m (the accurate ones). 0 = trust the GPS.
+        At 0.01 (time constant ~3 s at 30 fps): 5/12 pass-to-cone agreement 0.48 -> 0.29 m, 413 -> 287 cones (GPS-drift
+        duplicates merge), path vs the drawn racing line 0.90 -> 0.77 m; 0.1 over-corrects."""
         self.model, self.dev = (model.eval(), next(model.parameters()).device) if model is not None else (None, torch.device('cpu'))
         self.f, self.k1, self.h, self.pitch, self.dx = camera
         self.min_frames, self.gate, self.idle, self.assoc, self.merge, self.max_range, self.car_mask = min_frames, gate, idle, assoc, merge, max_range, car_mask
@@ -29,6 +34,8 @@ class LiveMapper:
         self.grid = defaultdict(list); self.cell = []           # 1 m cell -> cone indices, and each cone's current cell
         self.merged = {}                                        # merged-away cone -> the cone that absorbed it
         self.timing = defaultdict(float); self.frames = 0
+        self.loc_gain, self.loc_range, self.loc_max = loc_gain, loc_range, loc_max
+        self.corr = np.zeros(2); self.corr_log = []                # GPS correction (east, north m) and its history [t, de, dn]
 
     @torch.no_grad()
     def detect(self, frame):
@@ -70,6 +77,28 @@ class LiveMapper:
             best[0] += wt * e; best[1] += wt * n; best[2] += wt; best[4] = t; best[5] += 1; best[6 + int(c)] += wt * sc
             if best[5] == self.min_frames:                      # followed long enough: confirm now, while still approaching
                 best[9] = (list(best[:9]), self._commit(best[:9], t))   # (what was committed, into which cone)
+
+    def localize(self, t, w):
+        """Shift this frame's sightings by the running GPS correction, then update it: each near sighting that lands within
+        1 m of an established cone votes for the offset that would put it exactly on that cone (weighted 1/range: close
+        sightings are the accurate ones); the correction moves loc_gain of the way to the weighted mean vote."""
+        if not self.loc_gain or not len(w): return w
+        w = w.copy(); w[:, :2] += self.corr; num, den = np.zeros(2), 0.0
+        for e, n, c, r, sc in w:
+            if r > self.loc_range: continue
+            cx, cy = int(np.floor(e)), int(np.floor(n)); best, bd = None, 1.0
+            for gx in (cx - 1, cx, cx + 1):
+                for gy in (cy - 1, cy, cy + 1):
+                    for i in self.grid.get((gx, gy), ()):
+                        k = self.cones[i]
+                        if k[3] < 2: continue
+                        d = np.hypot(k[0] / k[2] - e, k[1] / k[2] - n)
+                        if d < bd: best, bd = k, d
+            if best is not None: wt = 1 / max(r, 1.0); num += wt * (np.array([best[0] / best[2] - e, best[1] / best[2] - n])); den += wt
+        if den:
+            self.corr += self.loc_gain * num / den
+            if np.hypot(*self.corr) > self.loc_max: self.corr *= self.loc_max / np.hypot(*self.corr)
+        self.corr_log.append((t, *self.corr)); return w
 
     def _close(self, k, t):
         """A pass is over: fold what the track saw after it confirmed (the close-up, best part) into its cone."""
@@ -122,7 +151,7 @@ class LiveMapper:
             det = self.detect(frame)
             if self.dev.type == 'cuda': torch.cuda.synchronize()
         b = time.perf_counter(); w = self.to_world(det, pose)
-        c = time.perf_counter(); self.track(t, w)
+        c = time.perf_counter(); w = self.localize(t, w); self.track(t, w)
         d = time.perf_counter()
         self.timing['detect'] += b - a; self.timing['project'] += c - b; self.timing['track+map'] += d - c; self.frames += 1
         return det, w
@@ -133,14 +162,17 @@ class LiveMapper:
         return np.c_[C[:, 0] / C[:, 2], C[:, 1] / C[:, 2], np.argmax(v, 1), C[:, 3], C[:, 7], v.max(1) / np.maximum(v.sum(1), 1e-9)]
 
 
-def map_sightings(w, **kw):
-    """Run the live mapper's tracking + map over already-placed sightings (rows [east, north, colour, t, range, score], e.g.
-    gopro_map.place), frame by frame in time order, exactly as on the car minus the detector. -> confirmed() at the end."""
+def map_sightings(w, mapper=False, **kw):
+    """Run the live mapper's localization + tracking + map over already-placed sightings (rows [east, north, colour, t, range,
+    score], e.g. gopro_map.place), frame by frame in time order, exactly as on the car minus the detector.
+    -> confirmed() at the end, or (with mapper=True) the LiveMapper and the sightings as it placed them."""
     L = LiveMapper(None, (1, 0, 1, 0, 0), **kw); w = w[np.argsort(w[:, 3], kind='stable')]
-    ts, idx = np.unique(w[:, 3], return_index=True)
-    for t, a, b in zip(ts, idx, np.r_[idx[1:], len(w)]): L.track(t, w[a:b][:, [0, 1, 2, 4, 5]])
+    ts, idx = np.unique(w[:, 3], return_index=True); out = []
+    for t, a, b in zip(ts, idx, np.r_[idx[1:], len(w)]):
+        f = L.localize(t, w[a:b][:, [0, 1, 2, 4, 5]]); L.track(t, f); out.append(f)
     for o in list(L.open): L._close(o, 1e18)
-    return L.confirmed()
+    if not mapper: return L.confirmed()
+    f = np.vstack(out); return L, np.c_[f[:, :3], w[:, 3], f[:, 3:]]
 
 
 def export_onnx(ckpt='models/cone_det.pt', out='models/cone_det.onnx'):
