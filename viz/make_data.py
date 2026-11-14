@@ -25,6 +25,15 @@ DET_FPS = 30                                                    # the detector r
 r3 = lambda a, k=3: np.round(np.asarray(a, float), k).tolist()
 
 
+def overlay(det, hold=0):
+    """Every detection for the video overlay, keyed by 30 fps frame index (whole pixels: the boxes are drawn ~400 px wide).
+    hold: also show each frame's boxes on the `hold` frames either side (detections made at 10 fps)."""
+    f = np.round(det[:, 0] * 30).astype(int); d = det
+    if hold: f = np.concatenate([f + k for k in range(-hold, hold + 1)]); d = np.tile(det, (2 * hold + 1, 1))
+    o = np.argsort(f, kind='stable'); f, d = f[o], d[o]; i = lambda a: np.round(a).astype(int).tolist()
+    return dict(f=f.tolist(), u=i(d[:, 1]), v=i(d[:, 2]), h=i(d[:, 3]), c=d[:, 4].astype(int).tolist())
+
+
 def steer(stem, log, offset, synced, t):
     """Front wheel angles along the path (rad, + = right): read off the video where the wheels are in shot, else bicycle + Ackermann."""
     sl, sr = G.steering(stem, log, offset, synced, t); return dict(sl=r3(sl, 3), sr=r3(sr, 3))
@@ -59,7 +68,6 @@ def make(run, model):
     for a, b, o in spans: m |= (log['t'] >= a + o) & (log['t'] < b + o)
     e0, n0 = np.median(log['e'][m]), np.median(log['n'][m])
     X = lambda e: e - e0; Z = lambda n: -(n - n0)
-    dv = det[np.abs(det[:, 0] * 10 - np.round(det[:, 0] * 10)) < 1e-3]          # the overlay draws one frame's boxes per 0.1 s
     os.makedirs('viz/media', exist_ok=True)
     link = f'viz/media/{stem}.mp4'
     if not os.path.islink(link): os.symlink(os.path.abspath(f'{G.DIR}/{stem}.mp4'), link)
@@ -68,7 +76,7 @@ def make(run, model):
         camera=dict(f=x[0], k1=x[1], h=x[2], pitch=x[3], dx=x[4], W=G.W, H=G.H, **view(stem)),
         path=dict(t=r3(log['t'][m] - T0, 2), x=r3(X(log['e'][m]), 2), z=r3(Z(log['n'][m]), 2), yaw=r3(log['yaw'][m], 4),
                   pitch=r3(log['pitch'][m] - p0, 4), v=r3(log['speed'][m], 2), **steer(stem, log, offset, synced, log['t'][m])),
-        dets=dict(t=r3(dv[:, 0], 1), u=r3(dv[:, 1], 1), v=r3(dv[:, 2], 1), h=r3(dv[:, 3], 1), c=dv[:, 4].astype(int).tolist()),   # 10 fps for the video overlay
+        dets=overlay(det),
         sightings=dict(x=r3(X(w[::3, 0]), 2), z=r3(Z(w[::3, 1]), 2), c=w[::3, 2].astype(int).tolist(), t=r3(w[::3, 3] - T0, 2)),   # every 3rd: only the shimmer and rays use them
         tracks=dict(x=r3(X(tr[:, 0]), 2), z=r3(Z(tr[:, 1]), 2), c=tr[:, 2].astype(int).tolist(), t=r3(tr[:, 4] - T0, 2)),
         cones=dict(x=r3(X(cones[:, 0]), 2), z=r3(Z(cones[:, 1]), 2), c=cones[:, 2].astype(int).tolist(), passes=cones[:, 3].astype(int).tolist(), share=r3(cones[:, 5], 2),
@@ -127,7 +135,7 @@ def make_skidpad(run, model, max_range=6):
         camera=dict(f=cam.fx, k1=0, h=1.0, pitch=0.25, dx=-0.1, mount_z=0.9, W=640, H=352, frame=np.mean(frames, 0).tolist(), content=[0, 1], aspect=3 / 4),
         path=dict(t=r3(log['t'][m] - T0, 2), x=r3(X(log['e'][m]), 2), z=r3(Z(log['n'][m]), 2), yaw=r3(log['yaw'][m], 4),
                   pitch=[0] * int(m.sum()), v=r3(log['speed'][m] / 2.37, 2), **steer(None, dict(log, speed=log['speed'] / 2.37), None, None, log['t'][m])),
-        dets=dict(t=r3(det[:, 0], 1), u=r3(det[:, 1], 1), v=r3(det[:, 2], 1), h=r3(det[:, 3], 1), c=det[:, 4].astype(int).tolist()),
+        dets=overlay(det, hold=1),                                     # glasses detections are 10 fps
         sightings=dict(x=r3(X(w[:, 0]), 2), z=r3(Z(w[:, 1]), 2), c=w[:, 2].astype(int).tolist(), t=r3(w[:, 3] - T0, 2)),
         tracks=dict(x=r3(X(tr[:, 0]), 2), z=r3(Z(tr[:, 1]), 2), c=tr[:, 2].astype(int).tolist(), t=r3(tr[:, 4] - T0, 2)),
         cones=dict(x=r3(X(cones[:, 0]), 2), z=r3(Z(cones[:, 1]), 2), c=cones[:, 2].astype(int).tolist(), passes=cones[:, 3].astype(int).tolist(), share=r3(cones[:, 5], 2),
