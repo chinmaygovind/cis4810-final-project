@@ -140,7 +140,7 @@ def detect_clip(model, clip, thresh=0.4):
     dev = next(model.parameters()).device
     for t, im, cam in frames(clip):
         d = decode(*model(torch.tensor(im, dtype=torch.float32, device=dev).permute(2, 0, 1)[None]), thresh=thresh)[0].cpu().numpy()
-        out += [(t, (x0 + x1) / 2, y1, y1 - y0, c, s) for x0, y0, x1, y1, s, c in d]
+        out += [(t, (x0 + x1) / 2, y1, y1 - y0, c, s) for x0, y0, x1, y1, s, c in d[:, :6]]
     return np.array(out).reshape(-1, 6), cam
 
 

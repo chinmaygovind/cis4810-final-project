@@ -16,6 +16,10 @@ This repo currently holds the **geometry + SLAM half** of the pipeline, tested o
 | `fetch_fsoco_kaggle.py` | Downloads 5 labelled images per team from the [Kaggle copy of FSOCO](https://www.kaggle.com/datasets/krupalshah123/fsoco-training-data) (the full set is 31.6 GB) |
 | `viz.py` | Frame-by-frame visualizer: camera view + top-down map, showing what SLAM did with every detection |
 | `test_pipeline.py` | `python3 test_pipeline.py`: projection round trip + noiseless SLAM sanity check |
+| `cone_pose.py` | Upright or knocked over, and which way the tip points, read off a cone mask (used for the MIT upright labels) |
+| `prep_pose.py` | REV 11 GoPro frames (1 per second) + the detector's boxes -> `data/rev11_pose/` for labelling the pose head |
+| `train_pose.py` | Trains ConeDet's pose head (upright / tip left / tip right / end on) with the rest frozen; prints held-out accuracy |
+| `labels/rev11_pose.json` | 512 hand-labelled cone poses from crops of the 5/12, 5/2 and 4/9 runs |
 
 Needs only `numpy` and `matplotlib`. Run `python3 run.py [--max-range 10]` (~1 min).
 
@@ -84,6 +88,17 @@ On a bigger, more varied set (`fetch_fsoco_kaggle.py`: 95 frames, 5 from each of
 `python3 real_samples.py --dir data/fsoco_kaggle --n 8`), 87 frames had at least 3 usable cones.
 Median flat-ground vs cone-size gap per frame: **0.52 m with the fitted horizon vs 6.51 m assuming a
 level camera**; 47% vs 6% of frames under 0.5 m. Fitted camera height: median 0.90 m (IQR 0.70-1.04 m). Focal length is assumed (90 deg HFOV), so metric scale is approximate.
+
+## Knocked-over cones (REV 11)
+Most cones the car passes close to on 5/12 are lying on their side (77 % of 512 hand-labelled close-up crops across three
+runs; nearly all of them on 5/12). The detector still finds them, but the horizon fit assumes upright 0.325 m cones, and the
+SAM 3 training set has almost none (~2 %). ConeDet now has a pose head: upright, tip left, tip right, or end on, read at each
+detection's centre. Only that head is trained (`train_pose.py`), so boxes, colours and every detection number are unchanged.
+On 191 held-out cones (5/12 after 30 min, 4/9 after 20 min): upright vs knocked over 0.98 (box-shape rule w/h >= 0.9: 0.76;
+always "knocked over": 0.85); all four poses 0.94; end on is the weak class (2 of 8).
+Dropping knocked-over cones does not rescue the cone-size horizon fit on 5/12 (camera height 1.79 m with every box, 1.95 m
+upright only, vs 1.67 m from self-calibration): 95 % of the close cones are down, so only far, few-pixel cones are left.
+The REV 11 maps keep using self-calibration, which only uses where cones touch the ground.
 
 ## Next iterations
 1. Estimate per-frame pitch (e.g. from the known cone spacing/track width, or an IMU) and re-run Exp 1 and 2.

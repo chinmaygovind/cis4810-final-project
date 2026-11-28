@@ -41,7 +41,7 @@ def detect_old(m, im):
 @torch.no_grad()
 def detect_new(m, im, thresh=0.3):
     x = torch.tensor(im, dtype=torch.float32, device=next(m.parameters()).device).permute(2, 0, 1)[None]
-    d = decode(*m(x), thresh=thresh)[0].cpu().numpy()
+    d = decode(*m(x)[:3], thresh=thresh)[0].cpu().numpy()
     return d[:, [0, 1, 2, 3, 5]]
 
 

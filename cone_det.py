@@ -1,12 +1,14 @@
 """Direct cone detector: ResNet18 (Jeffrey's encoder, layers 1-3) + FPN-lite + CenterNet heads.
 
 One forward pass gives, at 1/4 resolution, a centre heatmap per colour (0 blue, 1 yellow, 2 orange),
-the box size, and a sub-cell offset. No binary mask, no connected components, no colour rule.
+the box size, a sub-cell offset, and the cone's pose (POSES: upright, or knocked over with its tip pointing left / right in
+the image, or lying end-on toward / away from the camera; trained in train_pose.py). No binary mask, no connected components, no colour rule.
 Input is a raw 0-255 RGB float tensor (what Jeffrey's encoder was trained on).
 """
 import torch, torch.nn as nn, torch.nn.functional as F, torchvision
 
 IN_H, IN_W, STRIDE, NC = 352, 640, 4, 3
+POSES = ('upright', 'tip left', 'tip right', 'end on')
 
 
 class ConeDet(nn.Module):
@@ -18,7 +20,7 @@ class ConeDet(nn.Module):
         self.lat = nn.ModuleList([nn.Conv2d(c, ch, 1) for c in (64, 128, 256)])
         self.smooth = nn.Sequential(nn.Conv2d(ch, ch, 3, padding=1), nn.BatchNorm2d(ch), nn.ReLU())
         head = lambda k: nn.Sequential(nn.Conv2d(ch, ch, 3, padding=1), nn.ReLU(), nn.Conv2d(ch, k, 1))
-        self.hm, self.wh, self.off = head(NC), head(2), head(2)
+        self.hm, self.wh, self.off, self.pose = head(NC), head(2), head(2), head(len(POSES))
         self.hm[-1].bias.data.fill_(-2.19)                                   # prior p=0.1, standard CenterNet init
 
     def load_jeffrey_encoder(self, ckpt):
@@ -35,12 +37,13 @@ class ConeDet(nn.Module):
         p = self.lat[2](c3)
         p = self.lat[1](c2) + F.interpolate(p, scale_factor=2, mode='nearest')
         p = self.smooth(self.lat[0](c1) + F.interpolate(p, scale_factor=2, mode='nearest'))
-        return self.hm(p), self.wh(p), self.off(p)
+        return self.hm(p), self.wh(p), self.off(p), self.pose(p)
 
 
 @torch.no_grad()
-def decode(hm, wh, off, thresh=0.3, k=100):
-    """Heatmap peaks -> list (per image) of (N, 6) [x0, y0, x1, y1, score, colour] in input pixels."""
+def decode(hm, wh, off, pose=None, thresh=0.3, k=100):
+    """Heatmap peaks -> list (per image) of (N, 6) [x0, y0, x1, y1, score, colour] in input pixels,
+    or with `pose` (N, 8): + [P(knocked over), pose index into POSES]."""
     hm = hm.sigmoid()
     peaks = hm * (F.max_pool2d(hm, 3, 1, 1) == hm)
     B, C, H, W = hm.shape
@@ -53,7 +56,9 @@ def decode(hm, wh, off, thresh=0.3, k=100):
         y, x = ys[b][m], xs[b][m]
         w, h = wh[b, 0, y, x], wh[b, 1, y, x]
         cx, cy = (x + off[b, 0, y, x]) * STRIDE, (y + off[b, 1, y, x]) * STRIDE
-        out.append(torch.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, s[b][m], c[b][m].float()], 1))
+        cols = [cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, s[b][m], c[b][m].float()]
+        if pose is not None: q = pose[b, :, y, x].T.softmax(1); cols += [1 - q[:, 0], q.argmax(1).float()]
+        out.append(torch.stack(cols, 1))
     return out
 
 
@@ -86,5 +91,6 @@ if __name__ == '__main__':                                                   # s
     d = d[d[:, 5].argsort(descending=True)]
     assert torch.allclose(d[:, :4], b[:, :4], atol=1e-3) and d[:, 5].tolist() == [1, 0], d
     m = ConeDet(); y = m(torch.zeros(1, 3, IN_H, IN_W))
-    assert y[0].shape == (1, NC, IN_H // STRIDE, IN_W // STRIDE)
+    assert y[0].shape == (1, NC, IN_H // STRIDE, IN_W // STRIDE) and y[3].shape[1] == len(POSES)
+    assert decode(*y)[0].shape[1] == 8
     print('ok')

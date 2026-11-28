@@ -42,7 +42,7 @@ class LiveMapper:
         """frame: (352, 640, 3) uint8 rgb -> (N, 4) [u_foot, v_foot, colour, score]."""
         x = torch.from_numpy(frame).to(self.dev, non_blocking=True).permute(2, 0, 1)[None].float()
         with torch.autocast(self.dev.type, torch.float16, enabled=self.dev.type == 'cuda'):
-            hm, wh, off = self.model(x)
+            hm, wh, off, _ = self.model(x)
         d = decode(hm.float(), wh.float(), off.float(), thresh=0.4, k=64)[0].cpu().numpy()
         u0, u1, vt = self.car_mask; u = (d[:, 0] + d[:, 2]) / 2
         keep = ~((u > u0) & (u < u1) & (d[:, 3] > vt))
@@ -176,10 +176,10 @@ def map_sightings(w, mapper=False, **kw):
 
 
 def export_onnx(ckpt='models/cone_det.pt', out='models/cone_det.onnx'):
-    """Detector -> ONNX (fixed 1x3x352x640, raw 0-255 rgb in; heatmap / size / offset out). On the Jetson:
+    """Detector -> ONNX (fixed 1x3x352x640, raw 0-255 rgb in; heatmap / size / offset / pose out). On the Jetson:
     trtexec --onnx=cone_det.onnx --fp16 --saveEngine=cone_det.engine"""
     m = ConeDet(); m.load_state_dict(torch.load(ckpt, map_location='cpu')); m.eval()
-    torch.onnx.export(m, torch.zeros(1, 3, IN_H, IN_W), out, input_names=['image'], output_names=['heatmap', 'size', 'offset'], opset_version=17, dynamo=False)
+    torch.onnx.export(m, torch.zeros(1, 3, IN_H, IN_W), out, input_names=['image'], output_names=['heatmap', 'size', 'offset', 'pose'], opset_version=17, dynamo=False)
     print('wrote', out)
 
 

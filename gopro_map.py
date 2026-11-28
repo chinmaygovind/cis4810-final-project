@@ -163,7 +163,7 @@ def detect(model, stem, thresh=0.4, fps=FPS):
     dev, res, car = next(model.parameters()).device, [], CARS.get(stem, CAR)
     for t, im in frames(stem, fps=fps):
         d = decode(*model(torch.tensor(im, dtype=torch.float32, device=dev).permute(2, 0, 1)[None]), thresh=thresh)[0].cpu().numpy()
-        for x0, y0, x1, y1, s, c in d:
+        for x0, y0, x1, y1, s, c in d[:, :6]:
             u = (x0 + x1) / 2
             if car[0] < u < car[1] and y1 > car[2]: continue
             res.append((t, u, y1, y1 - y0, c, s))
