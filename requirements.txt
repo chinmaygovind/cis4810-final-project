@@ -1,0 +1,11 @@
+numpy
+matplotlib
+scipy
+pillow
+torch
+torchvision
+onnx
+opencv-python-headless
+pandas
+requests
+evo

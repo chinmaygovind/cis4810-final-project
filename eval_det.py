@@ -8,8 +8,6 @@ import numpy as np, torch, torch.nn.functional as F
 from PIL import Image
 from scipy import ndimage
 from torch.utils.flop_counter import FlopCounterMode
-sys.path.append('../driverless-perception/src')
-from segmentation_model import SegmentationModel
 from cone_det import ConeDet, decode, IN_H, IN_W
 from real_samples import load_yolo
 
@@ -18,6 +16,8 @@ MIN_H = 6                                         # judge cones >= 6 px tall at 
 
 
 def load_old(dev):
+    sys.path.append('../driverless-perception/src')      # baseline model lives in the PER repo; only needed here
+    from segmentation_model import SegmentationModel
     m = SegmentationModel('binary_resnet18_unet', device=dev); m.restore_model(JEFF); m.eval(); return m
 
 

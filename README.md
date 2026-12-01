@@ -2,8 +2,31 @@
 
 Chinmay Govind, Jeffrey Moon.
 
-This repo currently holds the **geometry + SLAM half** of the pipeline, tested on a **simulated** track
-(no real data has gone through it yet):
+Camera-only perception for Penn Electric Racing's driverless car: detect cones (ConeDet), place them on the
+ground (per-frame horizon fit), map them from REV 11 GoPro / Ray-Ban Meta footage synced to the car's GPS/IMU,
+and correct the GPS position from the mapped cones. A 3D replay is at cgovind.com/cis4810/final-project-demo.
+
+Setup: `pip install -r requirements.txt`, plus `ffmpeg` on PATH for anything that reads video.
+`data/` is git-ignored. The baseline segmentation model in `eval_det.py` / `prototype.ipynb` comes from the sibling
+PER repo `../driverless-perception` (`src/segmentation_model.py`, `model_ckpt/binary/resnet18_unet/`).
+
+### Detector and real-data pipeline
+
+| File | What it is |
+|---|---|
+| `prep_mit.py` | `mit_derived.zip` (SAM 3 colour masks) -> `data/mit_det` boxes at 640x352 |
+| `cone_det.py` | ConeDet: ResNet-18 (layers 1-3) + FPN-lite + CenterNet heads, box + colour per cone |
+| `train_det.py` | `python train_det.py [epochs]` -> `models/cone_det.pt` |
+| `eval_det.py` | Baseline (segmentation + blobs + colour rule) vs ConeDet: recall, colour accuracy, GMACs, latency |
+| `rev11_map.py` | Ray-Ban Meta skidpad clips (June 9/11) + car log -> cone map; notebook `rev11_meta.ipynb` |
+| `gopro_map.py` | Car-mounted GoPro runs + car log -> cone map; notebook `rev11_gopro.ipynb` |
+| `live.py` | Per-frame live mapper + GPS correction (Jetson-ready). `python live.py may12`; `python live.py --onnx` exports the detector |
+| `eval_traj.py` | `evo` APE/RPE: EKF-SLAM vs odometry in sim; odometry, cone-corrected and ORB-SLAM3 vs GPS on REV 11 |
+| `orbslam/` | ORB-SLAM3 monocular baseline: `python orbslam/prep.py may12`, then the Docker run in the Dockerfile header |
+| `replay.py` | `python replay.py june9` -> `media/june9_replay.mp4` (detections beside the map building) |
+| `viz/` | three.js replay viewer: `python viz/make_data.py may12`, then `python viz/serve.py`; `viz/tools/export_web.py` builds the static web copy |
+
+### Simulation and geometry (first half of the project)
 
 | File | What it is |
 |---|---|
@@ -21,7 +44,7 @@ This repo currently holds the **geometry + SLAM half** of the pipeline, tested o
 | `train_pose.py` | Trains ConeDet's pose head (upright / tip left / tip right / end on) with the rest frozen; prints held-out accuracy |
 | `labels/rev11_pose.json` | 512 hand-labelled cone poses from crops of the 5/12, 5/2 and 4/9 runs |
 
-Needs only `numpy` and `matplotlib`. Run `python3 run.py [--max-range 10]` (~1 min).
+The simulation files need only `numpy` and `matplotlib`. Run `python3 run.py [--max-range 10]` (~1 min).
 
 ## Visualizer
 
@@ -100,7 +123,37 @@ Dropping knocked-over cones does not rescue the cone-size horizon fit on 5/12 (c
 upright only, vs 1.67 m from self-calibration): 95 % of the close cones are down, so only far, few-pixel cones are left.
 The REV 11 maps keep using self-calibration, which only uses where cones touch the ground.
 
+## Real-data results (see the midterm report for tables)
+ConeDet vs baseline on the MIT test set: recall 0.75 -> 0.93, colour accuracy 0.78 -> 0.95, 16 -> 7 ms (`python eval_det.py`).
+REV 11 skidpad map median error 0.51 -> 0.45 m (June 9), 0.68 -> 0.56 m (June 11); cone-based GPS correction cuts
+pass-to-cone disagreement 0.48 -> 0.29 m on 5/12 (`live.py`, `viz/make_data.py`).
+
+## Trajectory error (`evo`, `python eval_traj.py may12 apr9`)
+APE = absolute position RMSE; RPE = position-drift RMSE per 10 m driven. Translation only.
+
+Sim (10 seeds, 2 laps, 10 m max range; reference = true path):
+
+| Trajectory | APE (m) | RPE per 10 m (m) |
+|---|---|---|
+| EKF-SLAM | 1.26 +- 0.51 | 0.26 +- 0.05 |
+| Odometry only | 5.97 +- 0.49 | 0.13 +- 0.01 |
+
+EKF-SLAM cuts global error ~5x, but is twice as jumpy locally: each landmark update snaps the pose.
+
+REV 11 (reference = GPS, not ground truth). Odometry = log speed + IMU yaw, dead reckoned per synced chapter:
+
+| Run | Trajectory | APE vs GPS (m) | RPE per 10 m (m) |
+|---|---|---|---|
+| 5/12 | odometry only | 18.80 | 0.61 |
+| 5/12 | cone-corrected | 1.18 | 0.04 |
+| 4/9 | odometry only | 98.07 | 2.85 |
+| 4/9 | cone-corrected | 0.53 | 0.05 |
+| 5/12 | ORB-SLAM3 monocular, biggest of 51 maps, Sim(3)-aligned | 59.53 | 37.46 |
+
+Without GPS the car is lost within a lap; the cone correction moves GPS by ~0.5-1.2 m overall and stays smooth (0.04 m per 10 m).
+ORB-SLAM3 (`orbslam/`) lost tracking 51 times; its biggest map covers 11% of the run with collapsed scale. All results: `RESULTS.md`.
+
 ## Next iterations
-1. Estimate per-frame pitch (e.g. from the known cone spacing/track width, or an IMU) and re-run Exp 1 and 2.
-2. Keep new landmarks tentative until they're seen 2-3 times, so phantom detections never enter the state.
-3. Swap the simulated detections for the segmentation model's output on real recordings, against a tape-measured layout.
+1. Smooth the EKF pose updates (the RPE above).
+2. Fine-tune ConeDet on REV 11 frames (it sees a cone in only 20-30% of the frames it's in view).
+3. Better ranging past 6 m (fuse cone-size and flat-ground range).

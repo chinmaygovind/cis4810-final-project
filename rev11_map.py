@@ -144,9 +144,6 @@ def detect_clip(model, clip, thresh=0.4):
     return np.array(out).reshape(-1, 6), cam
 
 
-CONE_H = 0.325                                     # FSAE small cone height, m
-
-
 def ground(det, cam, max_range=15, by_size=True):
     """Per frame: fit horizon (pitch + height) from its cones when it has >= 3, else borrow the nearest fitted frame within 1 s,
     else (by_size) range each cone from its own size alone: distance = focal * 0.325 m / box height (loose: ~15 % median off
@@ -162,7 +159,7 @@ def ground(det, cam, max_range=15, by_size=True):
         near = ft[np.abs(ft - t).argmin()] if len(ft) else None
         if near is None or abs(near - t) > 1:
             if not by_size: continue
-            d = det[det[:, 0] == t]; r = cam.fy * CONE_H / d[:, 3]; a = np.arctan((d[:, 1] - cam.cx) / cam.fx)
+            d = det[det[:, 0] == t]; r = cam.fy * SMALL / d[:, 3]; a = np.arctan((d[:, 1] - cam.cx) / cam.fx)
             ok = r < max_range
             out += [(t, ri * np.cos(ai), -ri * np.sin(ai), col) for ri, ai, col in zip(r[ok], a[ok], d[ok, 4])]
             continue
