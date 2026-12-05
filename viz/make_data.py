@@ -20,6 +20,7 @@ RUNS = {  # stem, log day, chapters [(video t0, t1, log offset)] from gopro_map.
     'mar22_theo': ('07_3.22.26_Driver_Selection_-_Theo', '2026-03-22', [(2, 470, 1774189468.0)], 3),
     'mar22_owen': ('08_3.22.26_Driver_Selection_-_Owen', '2026-03-22', [(2, 392, 1774188802.7)], 3),
 }   # last field: sightings a pass needs to count (a cone is confirmed once it is seen on 2 passes)
+CAM_H = 1.20                                                    # GoPro on top of the main roll hoop (REV 11 CAD: hoop top 1.20 m)
 LOC_GAIN = 0.01                                                 # GPS correction from the cones (live.LiveMapper.localize): 5/12 pass agreement 0.48 -> 0.29 m
 PASSES = 1                                                      # cones confirm on the first approach (live.LiveMapper)
 DET_FPS = 30                                                    # the detector runs on every frame of the 30 fps video
@@ -79,8 +80,8 @@ def make(run, model):
     if stem in G.CROP: x = np.array([cam.fx, 0, cam.h, cam.pitch, 0])   # short runs: self-calibration shrinks the map (h -> 0.2-0.5 m), keep the horizon fit
     elif os.path.exists(cal): x = np.load(cal)
     else:                                                      # fit on the first 60 % of the run, as for 5/12
-        x0 = np.array([cam.fx, 0, cam.h, cam.pitch, 0]); tt = offset(det[:, 0]); cut = np.quantile(tt, 0.6)
-        x, _ = G.self_calibrate(det, log, offset, x0, p0, lambda t: t < cut); np.save(cal, x)
+        x0 = np.array([cam.fx, 0, CAM_H, cam.pitch, 0]); tt = offset(det[:, 0]); cut = np.quantile(tt, 0.6)
+        x, _ = G.self_calibrate(det, log, offset, x0, p0, lambda t: t < cut, fixed=(0, 2, 3)); np.save(cal, x)   # focal from turning, height measured, pitch from the horizon
     w = G.place(det, log, offset, x, p0)
     MIN_FRAMES *= DET_FPS // 10                                     # the per-pass minimum was set for 10 fps
     # the live mapper: localizes against the cones it has mapped (GPS correction), confirms cones on the first approach

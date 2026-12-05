@@ -283,9 +283,11 @@ def cones_from_tracks(tr, r=1.0, min_passes=2, min_frames=3, dedupe=1.0):
     return out[keep][:, :7]
 
 
-def self_calibrate(det, log, offset, x0, p0, fit_mask):
+def self_calibrate(det, log, offset, x0, p0, fit_mask, fixed=()):
     """Camera model that makes sightings of the same cone from different passes agree (no ground truth): minimise the
-    median distance from each sighting to the nearest same-colour sighting > 8 s away. Fit only on `fit_mask` times."""
+    median distance from each sighting to the nearest same-colour sighting > 8 s away. Fit only on `fit_mask` times.
+    `fixed` indices of x keep their x0 value: pass agreement alone cannot pin the height (h = 1.0-1.85 m all agree within 1 cm
+    on 5/12, with pitch and focal making up the difference), so measured values are held."""
     from scipy.optimize import minimize
     from scipy.spatial import cKDTree
     def spread(x, sel):
@@ -293,10 +295,12 @@ def self_calibrate(det, log, offset, x0, p0, fit_mask):
         d, i = cKDTree(w[:, :2]).query(w[:, :2], k=40, distance_upper_bound=4); i = np.minimum(i, len(w) - 1)
         good = (d < 4) & (w[i, 2] == w[:, 2:3]) & (np.abs(w[i, 3] - w[:, 3:4]) > 8)
         return np.median(np.where(good, d, 4).min(1))
-    steps = np.array([40, 0.15, 0.3, 0.05, 0.8])
-    simplex = np.vstack([x0] + [x0 + np.eye(5)[k] * steps[k] for k in range(5)])
-    x = minimize(lambda x: spread(x, fit_mask), x0, method='Nelder-Mead', options=dict(maxiter=400, xatol=1e-3, fatol=1e-4, initial_simplex=simplex)).x
-    return x, spread
+    free = [k for k in range(5) if k not in fixed]
+    def full(z): x = np.array(x0, float); x[free] = z; return x
+    steps = np.array([40, 0.15, 0.3, 0.05, 0.8])[free]; z0 = np.asarray(x0, float)[free]
+    simplex = np.vstack([z0] + [z0 + np.eye(len(free))[k] * steps[k] for k in range(len(free))])
+    z = minimize(lambda z: spread(full(z), fit_mask), z0, method='Nelder-Mead', options=dict(maxiter=400, xatol=1e-3, fatol=1e-4, initial_simplex=simplex)).x
+    return full(z), spread
 
 
 def plot_track(log, w, cones, t0, t1, title=''):
