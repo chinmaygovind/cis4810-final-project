@@ -79,6 +79,11 @@ class LiveMapper:
             best[0] += wt * e; best[1] += wt * n; best[2] += wt; best[4] = t; best[5] += 1; best[6 + int(c)] += wt * sc
             if best[5] == self.min_frames:                      # followed long enough: confirm now, while still approaching
                 best[9] = (list(best[:9]), self._commit(best[:9], t))   # (what was committed, into which cone)
+            elif best[9] is not None:                          # confirmed earlier this pass: log the cone's running estimate
+                snap, i = best[9]
+                while self.cones[i][2] == 0: i = self.merged[i]
+                c = self.cones[i]; s = [c[q] + best[q] - snap[q] for q in range(3)]; h = self.hist[i]
+                if not h or np.hypot(s[0] / s[2] - h[-1][1], s[1] / s[2] - h[-1][2]) > .05: h.append((t, s[0] / s[2], s[1] / s[2]))
 
     def localize(self, t, w):
         """Shift this frame's sightings by the running GPS correction, then update it: each near sighting that lands within

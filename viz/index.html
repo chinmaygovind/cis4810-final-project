@@ -261,7 +261,7 @@ async function loadRun(name) {
 
 // ---------- per frame ----------
 const tmpC = new THREE.Color(), camPos = new THREE.Vector3(), fwd = new THREE.Vector3(), want = new THREE.Vector3(), look = new THREE.Vector3(), sCam = new THREE.Vector3(), sLook = new THREE.Vector3();
-let camInit = false, ringList = []; const POP = 1.5, SLIDE = .5;   // seconds a newly confirmed cone pops and glows; seconds it takes to slide to a new estimate
+let camInit = false, ringList = []; const POP = 1.5, SLIDE = .12;   // seconds a newly confirmed cone pops and glows; seconds it takes to slide to a new estimate
 function update(dt) {
   if (playing) { T += dt * rate; if (T >= R.t1) { T = R.t1; playing = false; $('play').textContent = '▶'; } }
   const p = pose(T);
