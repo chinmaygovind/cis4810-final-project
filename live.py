@@ -13,6 +13,7 @@ import sys, time
 from collections import defaultdict
 import numpy as np, torch
 from cone_det import ConeDet, decode, IN_H, IN_W
+G_PITCH_GAIN = 0.0                                          # = gopro_map.PITCH_GAIN (not imported: live.py runs on the car without it)
 
 
 class LiveMapper:
@@ -33,6 +34,7 @@ class LiveMapper:
         self.cones = []                                         # cones: [sx, sy, sw, passes, v0, v1, v2, t_confirmed]
         self.grid = defaultdict(list); self.cell = []           # 1 m cell -> cone indices, and each cone's current cell
         self.merged = {}                                        # merged-away cone -> the cone that absorbed it
+        self.hist = defaultdict(list)                           # cone -> [(t, east, north)] after every commit that moved it
         self.timing = defaultdict(float); self.frames = 0
         self.loc_gain, self.loc_range, self.loc_max = loc_gain, loc_range, loc_max
         self.corr = np.zeros(2); self.corr_log = []                # GPS correction (east, north m) and its history [t, de, dn]
@@ -43,7 +45,7 @@ class LiveMapper:
         x = torch.from_numpy(frame).to(self.dev, non_blocking=True).permute(2, 0, 1)[None].float()
         with torch.autocast(self.dev.type, torch.float16, enabled=self.dev.type == 'cuda'):
             hm, wh, off, _ = self.model(x)
-        d = decode(hm.float(), wh.float(), off.float(), thresh=0.4, k=64)[0].cpu().numpy()
+        d = decode(hm.float(), wh.float(), off.float(), thresh=0.5, k=64)[0].cpu().numpy()
         u0, u1, vt = self.car_mask; u = (d[:, 0] + d[:, 2]) / 2
         keep = ~((u > u0) & (u < u1) & (d[:, 3] > vt))
         return np.c_[u, d[:, 3], d[:, 5], d[:, 4]][keep]
@@ -53,7 +55,7 @@ class LiveMapper:
         e, n, yaw, car_pitch = pose
         xd, yd = (det[:, 0] - IN_W / 2) / self.f, (det[:, 1] - IN_H / 2) / self.f
         s = 1 + self.k1 * (xd * xd + yd * yd); X, Y = xd * s, yd * s
-        pt = self.pitch + car_pitch
+        pt = self.pitch + G_PITCH_GAIN * car_pitch                # gopro_map.PITCH_GAIN: the logged pitch is not the camera's
         rx, ry, rz = np.cos(pt) - Y * np.sin(pt), -X, -np.sin(pt) - Y * np.cos(pt)
         with np.errstate(divide='ignore', invalid='ignore'): lam = np.where(rz < 0, -self.h / rz, np.nan)
         fw, lf = rx * lam, ry * lam; r = np.hypot(fw, lf)
@@ -120,7 +122,8 @@ class LiveMapper:
                     c = self.cones[i]; d = np.hypot(c[0] / c[2] - e, c[1] / c[2] - n)
                     if d < bd: best, bd = i, d
         if best is None:
-            self.cones.append([k[0], k[1], k[2], 1, k[6], k[7], k[8], t]); self.cell.append(None); self._file(len(self.cones) - 1); return len(self.cones) - 1
+            self.cones.append([k[0], k[1], k[2], 1, k[6], k[7], k[8], t]); self.cell.append(None); self._file(len(self.cones) - 1)
+            self.hist[len(self.cones) - 1].append((t, e, n)); return len(self.cones) - 1
         c = self.cones[best]
         c[0] += k[0]; c[1] += k[1]; c[2] += k[2]; c[3] += new_pass; c[4] += k[6]; c[5] += k[7]; c[6] += k[8]
         self._file(best)
@@ -134,7 +137,7 @@ class LiveMapper:
                     for q in range(7): c[q] += o[q]
                     c[7] = min(c[7], o[7])
                     self.grid[self.cell[j]].remove(j); self.cell[j] = None; o[:] = [0., 0., 0., 0, 0., 0., 0., np.nan]; self.merged[j] = best
-        self._file(best); return best
+        self._file(best); self.hist[best].append((t, c[0] / c[2], c[1] / c[2])); return best
 
     def _file(self, i):
         """Keep cone i in the grid cell of its current position (cells are tracked explicitly, so a merge can't desync them)."""
@@ -156,6 +159,10 @@ class LiveMapper:
         self.timing['detect'] += b - a; self.timing['project'] += c - b; self.timing['track+map'] += d - c; self.frames += 1
         return det, w
 
+    def history(self):
+        """For each confirmed() row, its estimate over time: (n, 3) [t, east, north], from the first (far-off) estimate to the close-up one."""
+        return [np.array(self.hist[i]) for i, c in enumerate(self.cones) if c[2] > 0]
+
     def confirmed(self):
         """Current map: rows [east, north, colour, passes, t_confirmed, colour share]."""
         C = np.array(self.cones).reshape(-1, 8); C = C[C[:, 2] > 0]; v = C[:, 4:7]
@@ -172,7 +179,7 @@ def map_sightings(w, mapper=False, **kw):
         f = L.localize(t, w[a:b][:, [0, 1, 2, 4, 5]]); L.track(t, f); out.append(f)
     for o in list(L.open): L._close(o, 1e18)
     if not mapper: return L.confirmed()
-    f = np.vstack(out); return L, np.c_[f[:, :3], w[:, 3], f[:, 3:]]
+    f = np.vstack(out); return L, np.c_[f[:, :3], w[:, 3], f[:, 3:], w[:, 6:]]   # extra columns (pose) carried through
 
 
 def export_onnx(ckpt='models/cone_det.pt', out='models/cone_det.onnx'):

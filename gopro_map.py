@@ -17,6 +17,9 @@ VIDEOS = {  # file stem -> log day (from the video titles)
     '05_3.22.26_Driver_Selection_-_JC': '2026-03-22', '01_First_Person_POV_Accel_Run': None, '06_3.22.26_Driver_Selection_-_Leshinskie': '2026-03-22',
     '07_3.22.26_Driver_Selection_-_Theo': '2026-03-22', '08_3.22.26_Driver_Selection_-_Owen': '2026-03-22'}
 FPS, W, H = 10, 640, 352           # frames go 1280x720 -> 640x360 -> top 8 rows dropped -> 640x352 (no squash)
+# How much of the logged IMU pitch tilts the camera in place(). 0: the logged pitch reads braking as tilt, and following it made far
+# sightings disagree more with the close-up ones (4/9 upright: bias +0.12 -> -0.04 m, typical error 0.35 -> 0.26 m at gain 0).
+PITCH_GAIN = 0.0
 # the 3/22 driver-selection uploads are a portrait phone video pillarboxed in 16:9 (content x 437-842 of 1280): the phone sits behind
 # the driver looking forward, so the detector sees the band from just above the horizon to the cockpit rim, upscaled x1.58
 PORTRAIT = (406, 223, 437, 300)    # crop w, h, x, y in 1280x720 source pixels
@@ -155,19 +158,20 @@ CARS = {s: (-1, 0.86 * W, 0.48 * H) for s in CROP}    # portrait phone: the cock
 
 
 @torch.no_grad()
-def detect(model, stem, thresh=0.4, fps=FPS):
-    """Detections at `fps` (10 or the video's full 30), cached: rows [t_video, u_foot, v_foot, h_px, colour, score].
+def detect(model, stem, thresh=0.5, fps=FPS):
+    """Detections at `fps` (10 or the video's full 30), cached: rows [t_video, u_foot, v_foot, h_px, colour, score, P(knocked over),
+    pose index into cone_det.POSES] (caches from before the pose head stop at score).
     Boxes on the car's body are dropped."""
     out = f'data/rev11/{stem}_det.npy' if fps == FPS else f'data/rev11/{stem}_det{fps}.npy'
     if os.path.exists(out): return np.load(out)
     dev, res, car = next(model.parameters()).device, [], CARS.get(stem, CAR)
     for t, im in frames(stem, fps=fps):
         d = decode(*model(torch.tensor(im, dtype=torch.float32, device=dev).permute(2, 0, 1)[None]), thresh=thresh)[0].cpu().numpy()
-        for x0, y0, x1, y1, s, c in d[:, :6]:
+        for x0, y0, x1, y1, s, c, pk, po in d:
             u = (x0 + x1) / 2
             if car[0] < u < car[1] and y1 > car[2]: continue
-            res.append((t, u, y1, y1 - y0, c, s))
-    res = np.array(res).reshape(-1, 6); np.save(out, res); return res
+            res.append((t, u, y1, y1 - y0, c, s, pk, po))
+    res = np.array(res).reshape(-1, 8); np.save(out, res); return res
 
 
 def calibrate(stem, log, offset, det):
@@ -214,13 +218,13 @@ def build(model, stem, log, spans, max_range=15):
 
 
 def place(det, log, offset, x, p0, max_range=15):
-    """Detections -> world [east, north, colour, t_log, range, score] with a self-calibrated camera x = (focal px, k1 radial distortion,
+    """Detections -> world [east, north, colour, t_log, range, score, (P(knocked over), pose) if det has them] with a self-calibrated camera x = (focal px, k1 radial distortion,
     height m, pitch rad, camera metres ahead of the gps point). Car pitch from the imu tilts the camera per frame."""
     f, k1, h, pitch, dx = x
     t = offset(det[:, 0])
     xd, yd = (det[:, 1] - W / 2) / f, (det[:, 2] - H / 2) / f
     s = 1 + k1 * (xd * xd + yd * yd); X, Y = xd * s, yd * s                      # one-step radial undistortion
-    pt = pitch + np.interp(t, log['t'], log['pitch']) - p0
+    pt = pitch + PITCH_GAIN * (np.interp(t, log['t'], log['pitch']) - p0)
     rx, ry, rz = np.cos(pt) - Y * np.sin(pt), -X, -np.sin(pt) - Y * np.cos(pt)   # ray in the car frame (x fwd, y left, z up)
     with np.errstate(divide='ignore', invalid='ignore'):
         lam = np.where(rz < 0, -h / rz, np.nan)
@@ -229,7 +233,7 @@ def place(det, log, offset, x, p0, max_range=15):
     t, fw, lf, c, sc = t[ok], fw[ok], lf[ok], det[ok, 4], det[ok, 5]
     th, E, N = np.interp(t, log['t'], log['yaw']), np.interp(t, log['t'], log['e']), np.interp(t, log['t'], log['n'])
     E, N = E + dx * np.sin(th), N + dx * np.cos(th)
-    return np.c_[E + fw * np.sin(th) - lf * np.cos(th), N + fw * np.cos(th) + lf * np.sin(th), c, t, np.hypot(fw, lf), sc]
+    return np.c_[E + fw * np.sin(th) - lf * np.cos(th), N + fw * np.cos(th) + lf * np.sin(th), c, t, np.hypot(fw, lf), sc, det[ok, 6:]]
 
 
 def tracks(w, gate=1.5, idle=0.6):

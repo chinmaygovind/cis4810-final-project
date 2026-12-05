@@ -67,7 +67,7 @@
   <div class="stat"><div class="k">Pass estimates</div><div class="v" id="sSight">0</div></div>
   <div class="stat"><div class="k">Cones mapped</div><div class="v" id="sCones">0</div></div>
 </div>
-<div id="legend" class="glass"><span><i class="dot" style="background:var(--blue)"></i>blue</span><span><i class="dot" style="background:var(--yellow)"></i>yellow</span><span><i class="dot" style="background:var(--orange)"></i>orange</span><span>dot = one pass's estimate · a cone appears the moment the car confirms it (0.3 s of tracking, ~10 m ahead)</span></div>
+<div id="legend" class="glass"><span><i class="dot" style="background:var(--blue)"></i>blue</span><span><i class="dot" style="background:var(--yellow)"></i>yellow</span><span><i class="dot" style="background:var(--orange)"></i>orange</span><span>lying cone / dashed box = knocked over</span><span>dot = one pass's estimate · a cone appears the moment the car confirms it (0.3 s of tracking, ~10 m ahead)</span></div>
 <div id="cams" class="glass pills"></div>
 <div id="help" class="glass"><kbd>space</kbd> play · <kbd>1</kbd>–<kbd>5</kbd> camera · <kbd>←</kbd><kbd>→</kbd> 10 s · <kbd>V</kbd> video · drag to look around</div>
 <div id="video" class="glass"><div class="wrap"><video id="vid" muted playsinline preload="auto"></video><canvas id="ov"></canvas></div><div class="cap"><span>GOPRO · LIVE DETECTIONS</span><span id="vidState" class="live">● SYNCED</span></div></div>
@@ -215,7 +215,10 @@ async function loadRun(name) {
   { const C = R.cones; R.coneSets = [0, 1, 2].map(c => { const idx = []; C.c.forEach((cc, i) => cc === c && idx.push(i));
       const g = coneGeo.clone(), glow = new THREE.InstancedBufferAttribute(new Float32Array(Math.max(idx.length, 1)), 1); g.setAttribute('aGlow', glow);
       const solid = new THREE.InstancedMesh(g, coneMat(c), Math.max(idx.length, 1));
-      solid.count = idx.length; solid.frustumCulled = false; runGroup.add(solid); return { idx, solid, glow, state: new Int8Array(idx.length).fill(-1) }; });
+      solid.count = idx.length; solid.frustumCulled = false; runGroup.add(solid);
+      // knocked over (pose head): lying on its side, tip along C.tip (rad, clockwise from north), centred on its mapped point
+      const q = idx.map(i => C.tip && C.tip[i] != null ? new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), new THREE.Vector3(Math.sin(C.tip[i]), 0, -Math.cos(C.tip[i]))) : null);
+      return { idx, solid, glow, q, hj: new Int32Array(idx.length).fill(-1), state: new Int8Array(idx.length).fill(-1) }; });
     // a soft ring flashes on the ground when a cone is confirmed
     R.rings = new THREE.InstancedMesh(new THREE.PlaneGeometry(1.6, 1.6).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ map: radial('255,255,255', '255,255,255', .9), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }), 64);
     R.rings.count = 0; R.rings.frustumCulled = false; runGroup.add(R.rings); }
@@ -258,7 +261,7 @@ async function loadRun(name) {
 
 // ---------- per frame ----------
 const tmpC = new THREE.Color(), camPos = new THREE.Vector3(), fwd = new THREE.Vector3(), want = new THREE.Vector3(), look = new THREE.Vector3(), sCam = new THREE.Vector3(), sLook = new THREE.Vector3();
-let camInit = false, ringList = []; const POP = 1.5;   // seconds a newly confirmed cone pops and glows
+let camInit = false, ringList = []; const POP = 1.5, SLIDE = .5;   // seconds a newly confirmed cone pops and glows; seconds it takes to slide to a new estimate
 function update(dt) {
   if (playing) { T += dt * rate; if (T >= R.t1) { T = R.t1; playing = false; $('play').textContent = '▶'; } }
   const p = pose(T);
@@ -280,12 +283,19 @@ function update(dt) {
   const C = R.cones; let mapped = 0;
   for (const set of R.coneSets) { let dirty = false;
     for (let k = 0; k < set.idx.length; k++) { const ci = set.idx[k], st = T >= C.conf[ci] ? 2 : 0, age = T - C.conf[ci], live = st === 2 && age < POP; if (st) mapped++;
-      if (st === set.state[k] && !live) continue;
-      if (live && set.state[k] !== 2 && ringList.length < 64) ringList.push([C.x[ci], C.z[ci], C.conf[ci]]);
-      set.state[k] = st; dirty = true; v3.set(C.x[ci], 0, C.z[ci]);
+      // where the mapper had it at time T: its first (far-off) estimate, easing to each later one (C.ht / hx / hz) as passes close
+      let cx = C.x[ci], cz = C.z[ci], moving = false;
+      if (C.ht && C.ht[ci].length) { const ht = C.ht[ci], hx = C.hx[ci], hz = C.hz[ci]; let j = 0; while (j + 1 < ht.length && ht[j + 1] <= T) j++;
+        const a = j ? Math.min(1, (T - ht[j]) / SLIDE) : 1, e = a * a * (3 - 2 * a); moving = a < 1 || j !== set.hj[k]; set.hj[k] = j;
+        cx = j ? hx[j - 1] + (hx[j] - hx[j - 1]) * e : hx[0]; cz = j ? hz[j - 1] + (hz[j] - hz[j - 1]) * e : hz[0]; }
+      if (st === set.state[k] && !live && !(st && moving)) continue;
+      if (live && set.state[k] !== 2 && ringList.length < 64) ringList.push([cx, cz, C.conf[ci]]);
+      set.state[k] = st; dirty = true;
       // springs up from nothing with an overshoot, glowing white-hot and fading to its own colour
       const pop = st ? (live ? 1 - Math.exp(-age * 7) * Math.cos(age * 13) : 1) : 1e-4;
-      set.solid.setMatrixAt(k, m4.compose(v3, q0, s3.setScalar(Math.max(pop, 1e-4)))); set.glow.setX(k, live ? Math.exp(-age * 3) : 0); }
+      const q = set.q[k], sc = Math.max(pop, 1e-4), tp = C.tip && C.tip[ci], H = .16 * sc;   // a lying cone rests on its base's rim, its middle on the point
+      v3.set(cx - (q ? H * Math.sin(tp) : 0), q ? .114 * sc : 0, cz + (q ? H * Math.cos(tp) : 0));
+      set.solid.setMatrixAt(k, m4.compose(v3, q || q0, s3.setScalar(sc))); set.glow.setX(k, live ? Math.exp(-age * 3) : 0); }
     if (dirty) set.solid.instanceMatrix.needsUpdate = set.glow.needsUpdate = true; }
   ringList = ringList.filter(r => T - r[2] < 1 && T >= r[2]);  // POP s of glow, 1 s of ground ring R.rings.count = ringList.length;
   ringList.forEach((r, i) => { const a = T - r[2]; R.rings.setMatrixAt(i, m4.compose(v3.set(r[0], .03, r[1]), q0, s3.setScalar(.4 + a * 2.2))); R.rings.setColorAt(i, tmpC.setScalar(1 - a)); });
@@ -324,7 +334,7 @@ function drawBoxes(mt) {
   const D = R.dets, a = lowerBound(D.f, fr), b = lowerBound(D.f, fr + 1), [fx, fy, fw, fh] = R.camera.frame, [cx, cw] = R.camera.content;
   const X = u => (fx + u / 640 * fw - cx) / cw * w, Y = v => (fy + v / 352 * fh) * h, k = fw / 640 / cw * w;
   octx.lineWidth = 2 * devicePixelRatio;
-  for (let i = a; i < b; i++) { const hh = D.h[i], u = D.u[i], v = D.v[i]; octx.strokeStyle = CSS[D.c[i]]; octx.strokeRect(X(u) - .36 * hh * k, Y(v - hh), .72 * hh * k, Y(v) - Y(v - hh)); }
+  for (let i = a; i < b; i++) { const hh = D.h[i], u = D.u[i], v = D.v[i]; octx.strokeStyle = CSS[D.c[i]]; octx.setLineDash(D.k && D.k[i] ? [5 * devicePixelRatio, 4 * devicePixelRatio] : []); octx.strokeRect(X(u) - .36 * hh * k, Y(v - hh), .72 * hh * k, Y(v) - Y(v - hh)); }
 }
 if (vid.requestVideoFrameCallback) { const onFrame = (_, meta) => { drawBoxes(meta.mediaTime); vid.requestVideoFrameCallback(onFrame); }; vid.requestVideoFrameCallback(onFrame); }
 let sYaw = null;

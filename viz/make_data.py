@@ -32,13 +32,31 @@ def corrected(log, L):
     c = np.array(L.corr_log); return dict(log, e=log['e'] + np.interp(log['t'], c[:, 0], c[:, 1]), n=log['n'] + np.interp(log['t'], c[:, 0], c[:, 2]))
 
 
+def tips(cones, w, log, near=1.0, max_r=8.0):
+    """Knocked-over cones from the pose head: each confirmed cone's close sightings (within `near` m of it, seen from under `max_r` m,
+    where the box is tall enough to read) vote, weighted 1/range^2. -> per cone None (upright, or no pose in the data) or the
+    heading its tip points (rad, clockwise from north): tip left / right in the image = left / right of the camera, end on = along it."""
+    out = [None] * len(cones)
+    if w.shape[1] < 8: return out
+    w = w[w[:, 4] < max_r]; wt = 1 / np.maximum(w[:, 4], 1) ** 2
+    head = np.interp(w[:, 3], log['t'], log['yaw']) + np.select([w[:, 7] == 1, w[:, 7] == 2], [-np.pi / 2, np.pi / 2], 0)
+    for i, (e, n) in enumerate(cones[:, :2]):
+        k = np.hypot(w[:, 0] - e, w[:, 1] - n) < near
+        if not k.any() or np.average(w[k, 6], weights=wt[k]) < .5: continue
+        k &= w[:, 7] > 0
+        if k.any(): out[i] = round(float(np.arctan2((wt[k] * np.sin(head[k])).sum(), (wt[k] * np.cos(head[k])).sum())), 2)
+    return out
+
+
 def overlay(det, hold=0):
     """Every detection for the video overlay, keyed by 30 fps frame index (whole pixels: the boxes are drawn ~400 px wide).
     hold: also show each frame's boxes on the `hold` frames either side (detections made at 10 fps)."""
     f = np.round(det[:, 0] * 30).astype(int); d = det
     if hold: f = np.concatenate([f + k for k in range(-hold, hold + 1)]); d = np.tile(det, (2 * hold + 1, 1))
     o = np.argsort(f, kind='stable'); f, d = f[o], d[o]; i = lambda a: np.round(a).astype(int).tolist()
-    return dict(f=f.tolist(), u=i(d[:, 1]), v=i(d[:, 2]), h=i(d[:, 3]), c=d[:, 4].astype(int).tolist())
+    out = dict(f=f.tolist(), u=i(d[:, 1]), v=i(d[:, 2]), h=i(d[:, 3]), c=d[:, 4].astype(int).tolist())
+    if d.shape[1] >= 8: out['k'] = (d[:, 6] > .5).astype(int).tolist()            # knocked over (pose head)
+    return out
 
 
 def steer(stem, log, offset, synced, t):
@@ -66,7 +84,7 @@ def make(run, model):
     w = G.place(det, log, offset, x, p0)
     MIN_FRAMES *= DET_FPS // 10                                     # the per-pass minimum was set for 10 fps
     # the live mapper: localizes against the cones it has mapped (GPS correction), confirms cones on the first approach
-    L, w = map_sightings(w, mapper=True, min_frames=MIN_FRAMES, loc_gain=LOC_GAIN); cones = L.confirmed()
+    L, w = map_sightings(w, mapper=True, min_frames=MIN_FRAMES, loc_gain=LOC_GAIN); cones = L.confirmed(); hist = L.history()
     log = corrected(log, L)                                             # the car where the cones say it is
     tr = G.tracks(w); tr = tr[tr[:, 5] >= MIN_FRAMES]                 # one estimate per cone per pass (the dots)
     tr = tr[np.argsort(tr[:, 4])]                                       # by the time the pass ended (the viewer counts with a binary search)
@@ -89,7 +107,8 @@ def make(run, model):
         sightings=dict(x=r3(X(w[::3, 0]), 2), z=r3(Z(w[::3, 1]), 2), c=w[::3, 2].astype(int).tolist(), t=r3(w[::3, 3] - T0, 2)),   # every 3rd: only the shimmer and rays use them
         tracks=dict(x=r3(X(tr[:, 0]), 2), z=r3(Z(tr[:, 1]), 2), c=tr[:, 2].astype(int).tolist(), t=r3(tr[:, 4] - T0, 2)),
         cones=dict(x=r3(X(cones[:, 0]), 2), z=r3(Z(cones[:, 1]), 2), c=cones[:, 2].astype(int).tolist(), passes=cones[:, 3].astype(int).tolist(), share=r3(cones[:, 5], 2),
-                   first=r3(np.array(first) - T0, 2), conf=r3(np.array(conf) - T0, 2)),
+                   first=r3(np.array(first) - T0, 2), conf=r3(np.array(conf) - T0, 2), tip=tips(cones, w, log),
+                   ht=[r3(h[:, 0] - T0, 2) for h in hist], hx=[r3(X(h[:, 1]), 2) for h in hist], hz=[r3(Z(h[:, 2]), 2) for h in hist]),   # estimate over time
     )
     os.makedirs('viz/data', exist_ok=True)
     json.dump(out, open(f'viz/data/{run}.json', 'w'), separators=(',', ':'))
