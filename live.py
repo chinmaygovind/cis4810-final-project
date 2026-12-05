@@ -136,6 +136,7 @@ class LiveMapper:
                     if j == best or np.hypot(o[0] / o[2] - e, o[1] / o[2] - n) >= self.merge: continue
                     for q in range(7): c[q] += o[q]
                     c[7] = min(c[7], o[7])
+                    hb = self.hist[best]; self.hist[best] = [h for h in self.hist.pop(j, []) if not hb or h[0] < hb[0][0]] + hb   # keep the earlier cone's past
                     self.grid[self.cell[j]].remove(j); self.cell[j] = None; o[:] = [0., 0., 0., 0, 0., 0., 0., np.nan]; self.merged[j] = best
         self._file(best); self.hist[best].append((t, c[0] / c[2], c[1] / c[2])); return best
 
